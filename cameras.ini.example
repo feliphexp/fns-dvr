@@ -1,0 +1,49 @@
+# Exemplo de configuracao FNS DVR - Copie para:
+# sdmc:/switch/fns-dvr/cameras.ini
+# (O app tambem cria e atualiza este arquivo automaticamente pelo teclado do Switch)
+
+[settings]
+default_user=admin
+default_pass=SUA_SENHA_AQUI
+transport=tcp
+decoder=software
+grid_substream=1
+stretch_fill=0
+auto_reconnect=1
+auto_open=1
+github_repo=feliphexp/fns-dvr
+auto_update=1
+
+[camera]
+id=intelbras_dvr_ch01
+name=DVR Intelbras - Portao (Cam 01)
+ip=192.168.1.100
+rtsp_port=554
+onvif_port=80
+xaddr=http://192.168.1.100/onvif/device_service
+main_rtsp=rtsp://admin:SUA_SENHA_AQUI@192.168.1.100:554/cam/realmonitor?channel=1&subtype=0
+sub_rtsp=rtsp://admin:SUA_SENHA_AQUI@192.168.1.100:554/cam/realmonitor?channel=1&subtype=1
+username=admin
+password=SUA_SENHA_AQUI
+manufacturer=Intelbras
+model=MHDX / NVD
+channel=1
+resolved=1
+source=intelbras
+
+[camera]
+id=intelbras_dvr_ch02
+name=DVR Intelbras - Garagem (Cam 02)
+ip=192.168.1.100
+rtsp_port=554
+onvif_port=80
+xaddr=http://192.168.1.100/onvif/device_service
+main_rtsp=rtsp://admin:SUA_SENHA_AQUI@192.168.1.100:554/cam/realmonitor?channel=2&subtype=0
+sub_rtsp=rtsp://admin:SUA_SENHA_AQUI@192.168.1.100:554/cam/realmonitor?channel=2&subtype=1
+username=admin
+password=SUA_SENHA_AQUI
+manufacturer=Intelbras
+model=MHDX / NVD
+channel=2
+resolved=1
+source=intelbras

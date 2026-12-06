@@ -1,0 +1,37 @@
+name: Build & Release FNS DVR (.nro)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-switch-nro:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Switch portlibs
+        run: |
+          dkp-pacman -Syu --noconfirm
+          dkp-pacman -S --noconfirm switch-ffmpeg switch-curl switch-sdl2 switch-sdl2_ttf switch-mbedtls
+
+      - name: Build fns-dvr.nro
+        run: |
+          make clean
+          make -j$(nproc)
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: fns-dvr.nro
+          generate_release_notes: true

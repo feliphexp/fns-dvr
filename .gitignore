@@ -1,0 +1,15 @@
+# Build artifacts
+build/
+*.elf
+*.nacp
+*.nro
+*.map
+*.o
+*.d
+*.tmp
+*.bak
+
+# Local credentials & runtime logs
+cameras.ini
+fns-dvr.log
+*.log
