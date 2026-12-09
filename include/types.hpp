@@ -51,6 +51,8 @@ struct CameraEntry {
     bool onvifResolved = false;
     bool ptzSupported = false;
     bool ptzUseRelative = false;
+    bool favorite = false;
+    int onvifAuthMode = 0; // 0=Auto/WSSE-Digest, 1=WSSE+HTTP-Digest, 2=WSSE-Text+Basic/Digest
 
     std::string activeUrl(bool preferSubStream) const {
         if (preferSubStream && !subRtspUrl.empty()) {
@@ -74,6 +76,7 @@ struct AppSettings {
     bool autoOpenOnStart = true;
     std::string githubRepo = "feliphexp/fns-dvr";
     bool autoUpdateOnStart = true;
+    int tourIntervalSec = 10;
 };
 
 struct StreamStats {

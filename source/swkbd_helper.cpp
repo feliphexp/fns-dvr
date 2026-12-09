@@ -18,11 +18,10 @@ bool promptText(const std::string& header,
         return false;
     }
 
-    if (isPassword) {
-        swkbdConfigMakePresetPassword(&kbd);
-    } else {
-        swkbdConfigMakePresetDefault(&kbd);
-    }
+    // Always use PresetDefault so users can clearly verify uppercase/lowercase/symbols
+    // in camera access keys (e.g. Intelbras Mibo labels) without blind typos.
+    (void)isPassword;
+    swkbdConfigMakePresetDefault(&kbd);
 
     if (numericOnly) {
         swkbdConfigSetType(&kbd, SwkbdType_NumPad);

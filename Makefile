@@ -20,7 +20,7 @@ INCLUDES	:=	include
 
 APP_TITLE	:=	FNS DVR
 APP_AUTHOR	:=	FNS
-APP_VERSION	:=	1.1.2
+APP_VERSION	:=	1.2.0
 ICON		:=	icon.jpg
 
 #---------------------------------------------------------------------------------
@@ -41,7 +41,7 @@ ASFLAGS		:=	-g $(ARCH)
 LDFLAGS		:=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,--wrap=av_get_random_seed -Wl,--wrap=av_random_bytes -Wl,-Map,$(notdir $*.map)
 
 LIBS		:=	-lSDL2_ttf -lSDL2 \
-				-lharfbuzz -lfreetype -lpng16 \
+				-lharfbuzz -lfreetype -lpng16 -ljpeg \
 				-lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d \
 				-lcurl -lmbedtls -lmbedx509 -lmbedcrypto \
 				-lbz2 -lz \

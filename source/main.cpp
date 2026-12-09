@@ -39,6 +39,7 @@ int main(int, char**) {
 
     nifmInitialize(NifmServiceType_User);
     plInitialize(PlServiceType_User);
+    psmInitialize();
 
     curl_global_init(CURL_GLOBAL_ALL);
     av_log_set_level(AV_LOG_QUIET);
@@ -57,6 +58,7 @@ int main(int, char**) {
     avformat_network_deinit();
     curl_global_cleanup();
 
+    psmExit();
     plExit();
     nifmExit();
     socketExit();

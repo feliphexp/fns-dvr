@@ -1,5 +1,6 @@
 #include "onvif_client.hpp"
 #include "intelbras.hpp"
+#include "sys_utils.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -17,9 +18,9 @@
 #include <mbedtls/sha1.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <random>
 #include <set>
 #include <sstream>
+#include <switch.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -27,25 +28,23 @@ namespace onvif {
 
 namespace {
 
+enum class AuthMode {
+    WsseDigestOnly = 0,          // WS-Security PasswordDigest only (no HTTP auth replay!)
+    WsseDigestAndHttpDigest = 1, // WS-Security PasswordDigest + HTTP Digest
+    WsseTextAndHttpAny = 2       // WS-Security PasswordText + HTTP Basic/Digest
+};
+
 std::string generateUuid() {
-    auto seed = static_cast<unsigned int>(
-        std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> dist(0, 15);
-    const char* hex = "0123456789abcdef";
-    const char* tpl = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx";
-    std::string out;
-    out.reserve(36);
-    for (const char* p = tpl; *p; ++p) {
-        if (*p == 'x') {
-            out.push_back(hex[dist(rng)]);
-        } else if (*p == 'y') {
-            out.push_back(hex[(dist(rng) & 0x3) | 0x8]);
-        } else {
-            out.push_back(*p);
-        }
-    }
-    return out;
+    unsigned char rnd[16];
+    randomGet(rnd, sizeof(rnd));
+    rnd[6] = (rnd[6] & 0x0F) | 0x40;
+    rnd[8] = (rnd[8] & 0x3F) | 0x80;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf),
+                  "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                  rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7],
+                  rnd[8], rnd[9], rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]);
+    return std::string(buf);
 }
 
 std::string xmlUnescape(const std::string& s) {
@@ -323,40 +322,42 @@ std::string currentUtcIso8601() {
 
 std::string buildWsSecurityHeader(const std::string& username,
                                   const std::string& password,
-                                  const std::string& createdUtc) {
+                                  const std::string& createdUtc,
+                                  bool plainPasswordText) {
     if (username.empty()) return "";
 
-    unsigned char nonce[16];
-    auto seed = static_cast<unsigned int>(
-        std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> byteDist(0, 255);
-    for (int i = 0; i < 16; ++i) {
-        nonce[i] = static_cast<unsigned char>(byteDist(rng));
-    }
+    // Cryptographically unique nonce on every single SOAP call (prevents Replay Attack faults!)
+    unsigned char nonce[20];
+    randomGet(nonce, sizeof(nonce));
 
     std::string created = createdUtc.empty() ? currentUtcIso8601() : createdUtc;
-
-    std::vector<unsigned char> concat;
-    concat.reserve(16 + created.size() + password.size());
-    concat.insert(concat.end(), nonce, nonce + 16);
-    concat.insert(concat.end(), created.begin(), created.end());
-    concat.insert(concat.end(), password.begin(), password.end());
-
-    unsigned char sha1Hash[20];
-    mbedtls_sha1_ret(concat.data(), concat.size(), sha1Hash);
-
     std::string nonceB64 = base64Encode(nonce, sizeof(nonce));
-    std::string digestB64 = base64Encode(sha1Hash, sizeof(sha1Hash));
 
     std::ostringstream ss;
     ss << "<s:Header>"
        << "<Security s:mustUnderstand=\"1\" xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
        << "<UsernameToken>"
-       << "<Username>" << xmlEscape(username) << "</Username>"
-       << "<Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest\">"
-       << digestB64 << "</Password>"
-       << "<Nonce EncodingType=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary\">"
+       << "<Username>" << xmlEscape(username) << "</Username>";
+
+    if (plainPasswordText) {
+        ss << "<Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText\">"
+           << xmlEscape(password) << "</Password>";
+    } else {
+        std::vector<unsigned char> concat;
+        concat.reserve(sizeof(nonce) + created.size() + password.size());
+        concat.insert(concat.end(), nonce, nonce + sizeof(nonce));
+        concat.insert(concat.end(), created.begin(), created.end());
+        concat.insert(concat.end(), password.begin(), password.end());
+
+        unsigned char sha1Hash[20];
+        mbedtls_sha1_ret(concat.data(), concat.size(), sha1Hash);
+        std::string digestB64 = base64Encode(sha1Hash, sizeof(sha1Hash));
+
+        ss << "<Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest\">"
+           << digestB64 << "</Password>";
+    }
+
+    ss << "<Nonce EncodingType=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary\">"
        << nonceB64 << "</Nonce>"
        << "<Created xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\">"
        << created << "</Created>"
@@ -369,15 +370,17 @@ std::string buildWsSecurityHeader(const std::string& username,
 std::string buildSoapEnvelope(const std::string& bodyXml,
                               const std::string& username,
                               const std::string& password,
-                              const std::string& createdUtc) {
+                              const std::string& createdUtc,
+                              bool plainPasswordText = false) {
     std::ostringstream ss;
     ss << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
        << "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
        << "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" "
        << "xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" "
+       << "xmlns:tr2=\"http://www.onvif.org/ver20/media/wsdl\" "
        << "xmlns:tt=\"http://www.onvif.org/ver10/schema\" "
        << "xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\">"
-       << buildWsSecurityHeader(username, password, createdUtc)
+       << buildWsSecurityHeader(username, password, createdUtc, plainPasswordText)
        << "<s:Body>" << bodyXml << "</s:Body>"
        << "</s:Envelope>";
     return ss.str();
@@ -400,18 +403,37 @@ struct SoapResponse {
     std::string curlError;
 };
 
-SoapResponse sendSoapRequest(const std::string& url,
-                             const std::string& soapAction,
-                             const std::string& envelope,
-                             const std::string& username,
-                             const std::string& password,
-                             long timeoutSec = 4) {
+bool isAuthFaultBody(const std::string& body) {
+    return body.find("NotAuthorized") != std::string::npos ||
+           body.find("Unauthorized") != std::string::npos ||
+           body.find("FailedAuthentication") != std::string::npos ||
+           body.find("InvalidSecurity") != std::string::npos ||
+           (body.find("Sender") != std::string::npos && body.find("Security") != std::string::npos);
+}
+
+bool isSoapSuccess(const SoapResponse& resp) {
+    return resp.curlOk && resp.httpCode == 200 &&
+           resp.body.find(":Fault>") == std::string::npos &&
+           resp.body.find("<Fault>") == std::string::npos;
+}
+
+SoapResponse sendSoapRaw(const std::string& url,
+                         const std::string& soapAction,
+                         const std::string& bodyXml,
+                         const std::string& username,
+                         const std::string& password,
+                         const std::string& createdUtc,
+                         AuthMode authMode,
+                         long timeoutSec = 4) {
     SoapResponse resp;
     CURL* curl = curl_easy_init();
     if (!curl) {
         resp.curlError = "curl_easy_init falhou";
         return resp;
     }
+
+    bool usePlain = (authMode == AuthMode::WsseTextAndHttpAny);
+    std::string envelope = buildSoapEnvelope(bodyXml, username, password, createdUtc, usePlain);
 
     struct curl_slist* headers = nullptr;
     std::string contentType = "Content-Type: application/soap+xml; charset=utf-8";
@@ -435,9 +457,16 @@ SoapResponse sendSoapRequest(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
     if (!username.empty()) {
-        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_ANY);
-        curl_easy_setopt(curl, CURLOPT_USERNAME, username.c_str());
-        curl_easy_setopt(curl, CURLOPT_PASSWORD, password.c_str());
+        if (authMode == AuthMode::WsseDigestAndHttpDigest) {
+            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_DIGEST);
+            curl_easy_setopt(curl, CURLOPT_USERNAME, username.c_str());
+            curl_easy_setopt(curl, CURLOPT_PASSWORD, password.c_str());
+        } else if (authMode == AuthMode::WsseTextAndHttpAny) {
+            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_DIGEST | CURLAUTH_BASIC);
+            curl_easy_setopt(curl, CURLOPT_USERNAME, username.c_str());
+            curl_easy_setopt(curl, CURLOPT_PASSWORD, password.c_str());
+        }
+        // AuthMode::WsseDigestOnly intentionally omits HTTP auth to avoid libcurl double-POST nonce replay!
     }
 
     CURLcode res = curl_easy_perform(curl);
@@ -453,12 +482,47 @@ SoapResponse sendSoapRequest(const std::string& url,
     return resp;
 }
 
+// Automatically tries the preferred AuthMode first, and on 400/401/403/Fault tries the other
+// ONVIF auth modes (WSSE-Digest-Only -> WSSE+HTTP-Digest -> WSSE-Text+Basic/Digest).
+SoapResponse sendSoapSmart(const std::string& url,
+                           const std::string& soapAction,
+                           const std::string& bodyXml,
+                           const std::string& username,
+                           const std::string& password,
+                           const std::string& createdUtc,
+                           AuthMode& inOutMode,
+                           long timeoutSec = 4) {
+    SoapResponse resp = sendSoapRaw(url, soapAction, bodyXml, username, password, createdUtc, inOutMode, timeoutSec);
+    if (isSoapSuccess(resp) || !resp.curlOk || username.empty()) {
+        return resp;
+    }
+
+    // Retry with alternative auth strategies when HTTP 400/401/403/500 auth fault happens
+    static const AuthMode kAllModes[3] = {
+        AuthMode::WsseDigestOnly,
+        AuthMode::WsseDigestAndHttpDigest,
+        AuthMode::WsseTextAndHttpAny
+    };
+    for (AuthMode m : kAllModes) {
+        if (m == inOutMode) continue;
+        SoapResponse alt = sendSoapRaw(url, soapAction, bodyXml, username, password, createdUtc, m, timeoutSec);
+        if (isSoapSuccess(alt)) {
+            inOutMode = m;
+            return alt;
+        }
+        if (alt.curlOk && resp.httpCode == 0) {
+            resp = alt;
+        }
+    }
+    return resp;
+}
+
 std::string queryDeviceUtcTime(const std::string& deviceXaddr) {
-    std::string env = buildSoapEnvelope("<tds:GetSystemDateAndTime/>", "", "", "");
-    SoapResponse resp = sendSoapRequest(
+    SoapResponse resp = sendSoapRaw(
         deviceXaddr,
         "http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime",
-        env, "", "", 2);
+        "<tds:GetSystemDateAndTime/>",
+        "", "", "", AuthMode::WsseDigestOnly, 2);
     if (!resp.curlOk || resp.httpCode != 200) {
         return currentUtcIso8601();
     }
@@ -484,13 +548,12 @@ std::string queryDeviceUtcTime(const std::string& deviceXaddr) {
     return currentUtcIso8601();
 }
 
-// Fast non-blocking batch TCP port probe on a list of IPv4 hosts
 std::vector<std::string> scanPortBatch(const std::vector<std::string>& ips,
                                        int port,
                                        int timeoutMs,
                                        const std::atomic<bool>* cancelFlag) {
     std::vector<std::string> openIps;
-    constexpr std::size_t kBatchSize = 28; // Safe for Switch BSD socket limits
+    constexpr std::size_t kBatchSize = 28;
 
     for (std::size_t offset = 0; offset < ips.size(); offset += kBatchSize) {
         if (cancelFlag && cancelFlag->load()) break;
@@ -559,42 +622,46 @@ bool tcpQuickCheck(const std::string& ip, int port, int timeoutMs) {
     return !res.empty();
 }
 
-// Lightweight RTSP DESCRIBE probe using libcurl to verify a candidate RTSP path without opening FFmpeg
-int probeRtspDescribe(const std::string& rtspUrl, const std::string& user, const std::string& pass) {
-    CURL* curl = curl_easy_init();
-    if (!curl) return 0;
+// Reliable RTSP DESCRIBE probe for libcurl 7.69.1 (tests Digest explicitly, then Basic)
+int probeRtspDescribe(const std::string& rawRtspUrl, const std::string& user, const std::string& pass) {
+    auto tryOnce = [&](long authFlags) -> int {
+        CURL* curl = curl_easy_init();
+        if (!curl) return 0;
 
-    std::string body;
-    curl_easy_setopt(curl, CURLOPT_URL, rtspUrl.c_str());
-    curl_easy_setopt(curl, CURLOPT_RTSP_STREAM_URI, rtspUrl.c_str());
-    curl_easy_setopt(curl, CURLOPT_RTSP_REQUEST, static_cast<long>(CURL_RTSPREQ_DESCRIBE));
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 2L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 2L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        std::string urlWithCreds = intelbras::injectRtspCredentials(rawRtspUrl, user, pass);
+        std::string body;
+        curl_easy_setopt(curl, CURLOPT_URL, urlWithCreds.c_str());
+        curl_easy_setopt(curl, CURLOPT_RTSP_STREAM_URI, rawRtspUrl.c_str());
+        curl_easy_setopt(curl, CURLOPT_RTSP_REQUEST, static_cast<long>(CURL_RTSPREQ_DESCRIBE));
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 2L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 2L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
-    if (!user.empty()) {
-        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_ANY);
-        curl_easy_setopt(curl, CURLOPT_USERNAME, user.c_str());
-        curl_easy_setopt(curl, CURLOPT_PASSWORD, pass.c_str());
+        if (!user.empty() && authFlags != 0) {
+            curl_easy_setopt(curl, CURLOPT_HTTPAUTH, authFlags);
+            curl_easy_setopt(curl, CURLOPT_USERNAME, user.c_str());
+            curl_easy_setopt(curl, CURLOPT_PASSWORD, pass.c_str());
+        }
+
+        long code = 0;
+        CURLcode res = curl_easy_perform(curl);
+        if (res == CURLE_OK) {
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        }
+        curl_easy_cleanup(curl);
+        return static_cast<int>(code);
+    };
+
+    if (user.empty()) {
+        return tryOnce(0);
     }
-
-    long code = 0;
-    CURLcode res = curl_easy_perform(curl);
-    if (res == CURLE_OK) {
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    }
-    curl_easy_cleanup(curl);
-    return static_cast<int>(code);
-}
-
-bool isAuthFaultBody(const std::string& body) {
-    return body.find("NotAuthorized") != std::string::npos ||
-           body.find("Unauthorized") != std::string::npos ||
-           body.find("FailedAuthentication") != std::string::npos ||
-           body.find("InvalidSecurity") != std::string::npos ||
-           body.find("401") != std::string::npos;
+    int code = tryOnce(CURLAUTH_DIGEST);
+    if (code == 200) return 200;
+    int code2 = tryOnce(CURLAUTH_BASIC);
+    if (code2 == 200) return 200;
+    return (code != 0) ? code : code2;
 }
 
 int parseQueryInt(const std::string& url, const std::string& key) {
@@ -609,7 +676,12 @@ int parseQueryInt(const std::string& url, const std::string& key) {
 std::string deriveFallbackPtzXaddr(const std::string& mediaXaddr, const std::string& deviceXaddr) {
     std::string base = !mediaXaddr.empty() ? mediaXaddr : deviceXaddr;
     if (base.empty()) return "";
-    // Many cameras serve PTZ on the exact same /onvif/ptz_service or /onvif/media_service URL
+    std::size_t m2Pos = base.find("media2_service");
+    if (m2Pos != std::string::npos) {
+        std::string cand = base;
+        cand.replace(m2Pos, 14, "ptz_service");
+        return cand;
+    }
     std::size_t mediaPos = base.find("media_service");
     if (mediaPos != std::string::npos) {
         std::string cand = base;
@@ -623,6 +695,34 @@ std::string deriveFallbackPtzXaddr(const std::string& mediaXaddr, const std::str
         return cand;
     }
     return base;
+}
+
+std::string makeFriendlyCameraName(const DiscoveredDevice& dev, const ResolveResult& res) {
+    auto isGeneric = [](const std::string& n) {
+        if (n.empty()) return true;
+        return n == "NVT" || n == "IPC" || n == "IPCamera" || n == "NetworkVideoTransmitter" ||
+               n.rfind("ONVIF ", 0) == 0 || n.rfind("Camera ", 0) == 0;
+    };
+
+    std::string shortIp = dev.ip;
+    std::size_t lastDot = dev.ip.rfind('.');
+    if (lastDot != std::string::npos && lastDot + 1 < dev.ip.size()) {
+        shortIp = dev.ip.substr(lastDot + 1);
+    }
+
+    if (!isGeneric(dev.name)) {
+        return dev.name;
+    }
+    if (!res.manufacturer.empty() && !res.model.empty() && res.manufacturer != "H264") {
+        return res.manufacturer + " " + res.model;
+    }
+    if (!res.model.empty()) {
+        return res.model + " (." + shortIp + ")";
+    }
+    if (!dev.hardware.empty()) {
+        return dev.hardware + " (." + shortIp + ")";
+    }
+    return "Camera " + dev.ip;
 }
 
 } // namespace
@@ -804,7 +904,6 @@ std::vector<DiscoveredDevice> discoverSubnetDevices(
 
     if (cancelFlag && cancelFlag->load()) return extra;
 
-    // Also probe popular ONVIF-specific ports for cameras where 554 may be closed or non-standard (Tapo 2020, ICSEE/Yoosee 8899)
     if (progressCb) {
         progressCb("Verificando cameras ONVIF (portas 2020 / 8899)...");
     }
@@ -837,7 +936,6 @@ std::vector<DiscoveredDevice> discoverSubnetDevices(
         if (d.name.empty()) d.name = "Camera PTZ/ONVIF " + ip;
     }
 
-    // For RTSP hosts without a detected ONVIF port yet, quickly probe common ONVIF HTTP ports
     static const int kOnvifPorts[] = {80, 8000, 8080, 5000};
     for (auto& kv : byIp) {
         if (cancelFlag && cancelFlag->load()) break;
@@ -872,28 +970,33 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
     }
 
     std::string deviceUtc = queryDeviceUtcTime(deviceXaddr);
+    AuthMode authMode = AuthMode::WsseDigestOnly;
 
-    // Step 1: Try GetServices (best way to detect Media + PTZ on modern cameras like Tapo, Intelbras Mibo, Hikvision)
+    std::string media1Xaddr;
+    std::string media2Xaddr;
+
+    // Step 1: GetServices (finds Media v10, Media2 v20, and PTZ v20)
     {
         std::string body =
             "<tds:GetServices>"
             "<tds:IncludeCapability>true</tds:IncludeCapability>"
             "</tds:GetServices>";
-        std::string env = buildSoapEnvelope(body, username, password, deviceUtc);
-        SoapResponse resp = sendSoapRequest(
+        SoapResponse resp = sendSoapSmart(
             deviceXaddr,
             "http://www.onvif.org/ver10/device/wsdl/GetServices",
-            env, username, password, 3);
+            body, username, password, deviceUtc, authMode, 3);
 
-        if (resp.curlOk && resp.httpCode == 200) {
+        if (isSoapSuccess(resp)) {
             auto svcBlocks = extractBlocks(resp.body, "Service");
             for (const auto& blk : svcBlocks) {
                 std::string ns, xaddr;
                 extractTagValue(blk.innerXml, "Namespace", ns);
                 extractTagValue(blk.innerXml, "XAddr", xaddr);
                 if (xaddr.empty()) continue;
-                if (ns.find("/media/") != std::string::npos && result.mediaXaddr.empty()) {
-                    result.mediaXaddr = xaddr;
+                if (ns.find("ver10/media") != std::string::npos && media1Xaddr.empty()) {
+                    media1Xaddr = xaddr;
+                } else if (ns.find("ver20/media") != std::string::npos && media2Xaddr.empty()) {
+                    media2Xaddr = xaddr;
                 } else if (ns.find("/ptz/") != std::string::npos && result.ptzXaddr.empty()) {
                     result.ptzXaddr = xaddr;
                     result.ptzSupported = true;
@@ -902,17 +1005,16 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
         }
     }
 
-    // Step 2: GetCapabilities (classic ONVIF Profile S)
+    // Step 2: GetCapabilities (classic Profile S)
     {
         std::string body =
             "<tds:GetCapabilities>"
             "<tds:Category>All</tds:Category>"
             "</tds:GetCapabilities>";
-        std::string env = buildSoapEnvelope(body, username, password, deviceUtc);
-        SoapResponse resp = sendSoapRequest(
+        SoapResponse resp = sendSoapSmart(
             deviceXaddr,
             "http://www.onvif.org/ver10/device/wsdl/GetCapabilities",
-            env, username, password, 4);
+            body, username, password, deviceUtc, authMode, 4);
 
         if (!resp.curlOk) {
             result.errorMessage = "Falha de rede: " + resp.curlError;
@@ -921,14 +1023,14 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
         result.httpCode = static_cast<int>(resp.httpCode);
         if (resp.httpCode == 401 || resp.httpCode == 403 || isAuthFaultBody(resp.body)) {
             result.authFailed = true;
-            result.errorMessage = "Autenticacao recusada (HTTP " + std::to_string(resp.httpCode) + ").";
+            result.errorMessage = "Autenticacao ONVIF recusada (HTTP " + std::to_string(resp.httpCode) + ").";
             return result;
         }
 
-        if (result.mediaXaddr.empty()) {
+        if (media1Xaddr.empty()) {
             std::string mediaBlock;
             if (extractTagValue(resp.body, "Media", mediaBlock)) {
-                extractTagValue(mediaBlock, "XAddr", result.mediaXaddr);
+                extractTagValue(mediaBlock, "XAddr", media1Xaddr);
             }
         }
         if (result.ptzXaddr.empty()) {
@@ -942,50 +1044,44 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
         }
     }
 
-    if (result.mediaXaddr.empty()) {
-        result.mediaXaddr = deviceXaddr;
-    }
+    result.mediaXaddr = !media1Xaddr.empty() ? media1Xaddr : (!media2Xaddr.empty() ? media2Xaddr : deviceXaddr);
 
     // Step 3: GetDeviceInformation (best effort)
     {
-        std::string env = buildSoapEnvelope("<tds:GetDeviceInformation/>", username, password, deviceUtc);
-        SoapResponse resp = sendSoapRequest(
+        SoapResponse resp = sendSoapSmart(
             deviceXaddr,
             "http://www.onvif.org/ver10/device/wsdl/GetDeviceInformation",
-            env, username, password, 3);
-        if (resp.curlOk && resp.httpCode == 200) {
+            "<tds:GetDeviceInformation/>",
+            username, password, deviceUtc, authMode, 3);
+        if (isSoapSuccess(resp)) {
             extractTagValue(resp.body, "Manufacturer", result.manufacturer);
             extractTagValue(resp.body, "Model", result.model);
         }
     }
 
-    // Step 4: GetProfiles on Media service
+    // Step 4: GetProfiles (tries Media v10 first, then Media2 v20 if needed!)
     std::vector<OnvifProfile> profiles;
+    bool usingMedia2 = false;
     bool anyProfileHasPtz = false;
-    {
-        std::string env = buildSoapEnvelope("<trt:GetProfiles/>", username, password, deviceUtc);
-        SoapResponse resp = sendSoapRequest(
-            result.mediaXaddr,
+
+    auto fetchProfilesMedia1 = [&](const std::string& url) -> bool {
+        SoapResponse resp = sendSoapSmart(
+            url,
             "http://www.onvif.org/ver10/media/wsdl/GetProfiles",
-            env, username, password, 4);
+            "<trt:GetProfiles/>",
+            username, password, deviceUtc, authMode, 4);
 
         if (!resp.curlOk) {
             result.errorMessage = "Erro em GetProfiles: " + resp.curlError;
-            return result;
+            return false;
         }
         result.httpCode = static_cast<int>(resp.httpCode);
         if (resp.httpCode == 401 || resp.httpCode == 403 || isAuthFaultBody(resp.body)) {
             result.authFailed = true;
-            result.errorMessage = "Sem permissao ONVIF (HTTP " + std::to_string(resp.httpCode) + ").";
-            return result;
+            result.errorMessage = "Senha ONVIF recusada (HTTP " + std::to_string(resp.httpCode) + ").";
+            return false;
         }
-        if (resp.httpCode != 200) {
-            std::string faultReason;
-            extractTagValue(resp.body, "Text", faultReason);
-            result.errorMessage = "ONVIF GetProfiles HTTP " + std::to_string(resp.httpCode) +
-                                  (faultReason.empty() ? "" : (": " + faultReason));
-            return result;
-        }
+        if (!isSoapSuccess(resp)) return false;
 
         auto blocks = extractBlocks(resp.body, "Profiles");
         for (const auto& blk : blocks) {
@@ -1013,6 +1109,62 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
             profiles.push_back(std::move(p));
             if (profiles.size() >= 32) break;
         }
+        return !profiles.empty();
+    };
+
+    auto fetchProfilesMedia2 = [&](const std::string& url) -> bool {
+        SoapResponse resp = sendSoapSmart(
+            url,
+            "http://www.onvif.org/ver20/media/wsdl/GetProfiles",
+            "<tr2:GetProfiles><tr2:Type>All</tr2:Type></tr2:GetProfiles>",
+            username, password, deviceUtc, authMode, 4);
+
+        if (!resp.curlOk) return false;
+        result.httpCode = static_cast<int>(resp.httpCode);
+        if (resp.httpCode == 401 || resp.httpCode == 403 || isAuthFaultBody(resp.body)) {
+            result.authFailed = true;
+            result.errorMessage = "Senha ONVIF recusada (HTTP " + std::to_string(resp.httpCode) + ").";
+            return false;
+        }
+        if (!isSoapSuccess(resp)) return false;
+
+        auto blocks = extractBlocks(resp.body, "Profiles");
+        for (const auto& blk : blocks) {
+            OnvifProfile p;
+            p.token = extractAttribute(blk.openTag, "token");
+            if (p.token.empty()) continue;
+            extractTagValue(blk.innerXml, "Name", p.name);
+            if (p.name.empty()) p.name = p.token;
+
+            std::string vecXml;
+            if (extractTagValue(blk.innerXml, "VideoEncoder", vecXml) ||
+                extractTagValue(blk.innerXml, "VideoEncoderConfiguration", vecXml)) {
+                extractTagValue(vecXml, "Encoding", p.encoding);
+                std::string wStr, hStr;
+                if (extractTagValue(vecXml, "Width", wStr)) p.width = std::atoi(wStr.c_str());
+                if (extractTagValue(vecXml, "Height", hStr)) p.height = std::atoi(hStr.c_str());
+            }
+
+            if (blk.innerXml.find("PTZ") != std::string::npos || !result.ptzXaddr.empty()) {
+                p.hasPtz = true;
+                anyProfileHasPtz = true;
+            }
+            profiles.push_back(std::move(p));
+            if (profiles.size() >= 32) break;
+        }
+        return !profiles.empty();
+    };
+
+    if (!media1Xaddr.empty() && fetchProfilesMedia1(media1Xaddr)) {
+        result.mediaXaddr = media1Xaddr;
+        usingMedia2 = false;
+    } else if (!media2Xaddr.empty() && fetchProfilesMedia2(media2Xaddr)) {
+        result.mediaXaddr = media2Xaddr;
+        usingMedia2 = true;
+    } else if (media1Xaddr.empty() && fetchProfilesMedia1(result.mediaXaddr)) {
+        usingMedia2 = false;
+    } else if (fetchProfilesMedia2(result.mediaXaddr)) {
+        usingMedia2 = true;
     }
 
     if (anyProfileHasPtz) {
@@ -1023,32 +1175,49 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
     }
 
     if (profiles.empty()) {
-        result.errorMessage = "Nenhum perfil de midia ONVIF encontrado.";
+        if (result.errorMessage.empty()) {
+            result.errorMessage = "Nenhum perfil de midia ONVIF encontrado.";
+        }
         return result;
     }
 
-    // Step 5: GetStreamUri for each profile
+    // Step 5: GetStreamUri (Media v10 or Media2 v20)
     for (auto& prof : profiles) {
-        std::ostringstream body;
-        body << "<trt:GetStreamUri>"
-             << "<trt:StreamSetup>"
-             << "<tt:Stream>RTP-Unicast</tt:Stream>"
-             << "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport>"
-             << "</trt:StreamSetup>"
-             << "<trt:ProfileToken>" << xmlEscape(prof.token) << "</trt:ProfileToken>"
-             << "</trt:GetStreamUri>";
-
-        std::string env = buildSoapEnvelope(body.str(), username, password, deviceUtc);
-        SoapResponse resp = sendSoapRequest(
-            result.mediaXaddr,
-            "http://www.onvif.org/ver10/media/wsdl/GetStreamUri",
-            env, username, password, 3);
-
-        if (resp.curlOk && resp.httpCode == 200) {
-            std::string uri;
-            if (extractTagValue(resp.body, "Uri", uri) && !uri.empty()) {
-                prof.rtspUri = intelbras::injectRtspCredentials(uri, username, password);
+        std::string uri;
+        if (usingMedia2) {
+            std::ostringstream body;
+            body << "<tr2:GetStreamUri>"
+                 << "<tr2:Protocol>RTSP</tr2:Protocol>"
+                 << "<tr2:ProfileToken>" << xmlEscape(prof.token) << "</tr2:ProfileToken>"
+                 << "</tr2:GetStreamUri>";
+            SoapResponse resp = sendSoapSmart(
+                result.mediaXaddr,
+                "http://www.onvif.org/ver20/media/wsdl/GetStreamUri",
+                body.str(), username, password, deviceUtc, authMode, 3);
+            if (isSoapSuccess(resp)) {
+                extractTagValue(resp.body, "Uri", uri);
             }
+        }
+        if (uri.empty()) {
+            std::ostringstream body;
+            body << "<trt:GetStreamUri>"
+                 << "<trt:StreamSetup>"
+                 << "<tt:Stream>RTP-Unicast</tt:Stream>"
+                 << "<tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport>"
+                 << "</trt:StreamSetup>"
+                 << "<trt:ProfileToken>" << xmlEscape(prof.token) << "</trt:ProfileToken>"
+                 << "</trt:GetStreamUri>";
+            SoapResponse resp = sendSoapSmart(
+                !media1Xaddr.empty() ? media1Xaddr : result.mediaXaddr,
+                "http://www.onvif.org/ver10/media/wsdl/GetStreamUri",
+                body.str(), username, password, deviceUtc, authMode, 3);
+            if (isSoapSuccess(resp)) {
+                extractTagValue(resp.body, "Uri", uri);
+            }
+        }
+
+        if (!uri.empty()) {
+            prof.rtspUri = intelbras::injectRtspCredentials(uri, username, password);
         }
     }
 
@@ -1063,13 +1232,19 @@ ResolveResult resolveDevice(const std::string& deviceXaddr,
         return result;
     }
 
+    result.authModeUsed = static_cast<int>(authMode);
     result.ok = true;
+    sys_utils::logMsg("ONVIF", "Resolvido %s (%s %s) profiles=%zu ptz=%d authMode=%d media2=%d",
+                      deviceXaddr.c_str(), result.manufacturer.c_str(), result.model.c_str(),
+                      result.profiles.size(), result.ptzSupported ? 1 : 0,
+                      result.authModeUsed, usingMedia2 ? 1 : 0);
     return result;
 }
 
 ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                                 const std::string& preferredUser,
-                                const std::string& preferredPass) {
+                                const std::string& preferredPass,
+                                bool tryFactoryDefaults) {
     struct Cred {
         std::string user;
         std::string pass;
@@ -1083,18 +1258,19 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
         creds.push_back({u, p});
     };
 
-    // Preferred user credentials first, then common factory defaults
     pushUnique(preferredUser, preferredPass);
-    pushUnique("", "");
-    pushUnique("admin", "");
-    pushUnique("admin", "admin");
-    pushUnique("admin", "123456");
-    pushUnique("admin", "admin123");
-    pushUnique("admin", "12345");
+    if (tryFactoryDefaults) {
+        pushUnique("", "");
+        pushUnique("admin", "");
+        pushUnique("admin", "admin");
+        pushUnique("admin", "123456");
+        pushUnique("admin", "admin123");
+        pushUnique("admin", "12345");
+    }
 
     ResolveResult lastRes;
 
-    // 1. Try ONVIF SOAP auto-resolution across credential list
+    // 1. Try ONVIF SOAP auto-resolution
     if (!dev.xaddr.empty()) {
         for (const auto& c : creds) {
             ResolveResult res = resolveDevice(dev.xaddr, c.user, c.pass);
@@ -1102,16 +1278,15 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                 return res;
             }
             lastRes = res;
-            // If it failed due to network error (not auth), no need to retry other credentials
             if (!res.authFailed && res.httpCode == 0) {
                 break;
             }
         }
     }
 
-    // 2. Fallback: if port 554 (RTSP) is open on the device, probe standard RTSP paths directly
-    // (handles Intelbras DVRs with ONVIF disabled or RTSP-only cameras automatically!)
-    bool rtspOpen = dev.hasRtspPort || tcpQuickCheck(dev.ip, dev.rtspPort, 200);
+    // 2. Direct RTSP Digest/Basic fallback (works for Intelbras Mibo iM3/iM4/iM5/iM7, DVRs, Tapo, Hikvision, etc.
+    // even if ONVIF SOAP is disabled or picky!)
+    bool rtspOpen = dev.hasRtspPort || tcpQuickCheck(dev.ip, dev.rtspPort, 220);
     if (rtspOpen) {
         struct PathTemplate {
             const char* mainPath;
@@ -1120,7 +1295,8 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
             bool isIntelbrasDvr;
         };
         static const PathTemplate kTemplates[] = {
-            {"/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1", "Intelbras/Dahua", true},
+            {"/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1", "Intelbras", true},
+            {"/cam/realmonitor?channel=1&subtype=0&unicast=true&proto=Onvif", "/cam/realmonitor?channel=1&subtype=1&unicast=true&proto=Onvif", "Intelbras Mibo", false},
             {"/stream1", "/stream2", "Tapo/RTSP", false},
             {"/live/ch00_0", "/live/ch00_1", "IP Cam RTSP", false},
             {"/onvif1", "/onvif2", "PTZ/RTSP", false},
@@ -1135,15 +1311,27 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                 std::string rawUrl = "rtsp://" + dev.ip + ":" + std::to_string(dev.rtspPort) + tpl.mainPath;
                 int code = probeRtspDescribe(rawUrl, c.user, c.pass);
                 if (code == 200) {
+                    sys_utils::logMsg("RTSP-AUTO", "Match direto %s (%s)", dev.ip.c_str(), tpl.brand);
                     ResolveResult res;
                     res.ok = true;
                     res.usedUsername = c.user;
                     res.usedPassword = c.pass;
                     res.manufacturer = tpl.brand;
-                    res.model = tpl.isIntelbrasDvr ? "DVR/NVR RTSP" : "Camera RTSP";
+                    res.model = !dev.hardware.empty() ? dev.hardware : (tpl.isIntelbrasDvr ? "DVR/Mibo RTSP" : "Camera RTSP");
+
+                    // Preserve PTZ capability if device is known Mibo/PTZ with ONVIF endpoint
+                    if (!dev.xaddr.empty() &&
+                        (dev.name.find("iM4") != std::string::npos ||
+                         dev.name.find("iM5") != std::string::npos ||
+                         dev.name.find("iM7") != std::string::npos ||
+                         dev.hardware.find("iM4") != std::string::npos ||
+                         dev.hardware.find("iM5") != std::string::npos ||
+                         dev.hardware.find("iM7") != std::string::npos)) {
+                        res.ptzXaddr = deriveFallbackPtzXaddr("", dev.xaddr);
+                        res.ptzSupported = true;
+                    }
 
                     if (tpl.isIntelbrasDvr) {
-                        // Probe additional DVR channels (up to 8) automatically!
                         for (int ch = 1; ch <= 8; ++ch) {
                             std::string chMain = "rtsp://" + dev.ip + ":" + std::to_string(dev.rtspPort) +
                                                  "/cam/realmonitor?channel=" + std::to_string(ch) + "&subtype=0";
@@ -1151,7 +1339,7 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                                 break;
                             }
                             OnvifProfile pm;
-                            pm.token = "ch" + std::to_string(ch) + "_main";
+                            pm.token = "MediaProfile000";
                             pm.name = "Canal " + std::to_string(ch);
                             pm.rtspUri = intelbras::buildRtspUrl(dev.ip, dev.rtspPort, c.user, c.pass, ch, 0);
                             pm.width = 1920;
@@ -1159,7 +1347,7 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                             res.profiles.push_back(std::move(pm));
 
                             OnvifProfile ps;
-                            ps.token = "ch" + std::to_string(ch) + "_sub";
+                            ps.token = "MediaProfile001";
                             ps.name = "Canal " + std::to_string(ch) + " Extra";
                             ps.rtspUri = intelbras::buildRtspUrl(dev.ip, dev.rtspPort, c.user, c.pass, ch, 1);
                             ps.width = 640;
@@ -1168,7 +1356,7 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                         }
                     } else {
                         OnvifProfile pm;
-                        pm.token = "main";
+                        pm.token = "MediaProfile000";
                         pm.name = "Principal";
                         pm.rtspUri = intelbras::injectRtspCredentials(rawUrl, c.user, c.pass);
                         pm.width = 1920;
@@ -1179,7 +1367,7 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                             std::string subRaw = "rtsp://" + dev.ip + ":" + std::to_string(dev.rtspPort) + tpl.subPath;
                             if (probeRtspDescribe(subRaw, c.user, c.pass) == 200) {
                                 OnvifProfile ps;
-                                ps.token = "sub";
+                                ps.token = "MediaProfile001";
                                 ps.name = "Extra";
                                 ps.rtspUri = intelbras::injectRtspCredentials(subRaw, c.user, c.pass);
                                 ps.width = 640;
@@ -1193,10 +1381,9 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                     saw401OnThisCred = true;
                     lastRes.authFailed = true;
                     lastRes.httpCode = code;
-                    lastRes.errorMessage = "Camera/DVR exige senha (HTTP 401).";
+                    lastRes.errorMessage = "Senha incorreta (HTTP 401). Em Intelbras Mibo use a Chave de Acesso da etiqueta.";
                 }
             }
-            // If none of the paths even replied 401/200, don't keep looping creds
             if (!saw401OnThisCred && !lastRes.authFailed) {
                 break;
             }
@@ -1209,9 +1396,7 @@ ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
 std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
                                             const ResolveResult& res) {
     std::vector<CameraEntry> out;
-
-    std::string baseName = !dev.name.empty() ? dev.name :
-                           (!res.model.empty() ? res.model : ("Camera " + dev.ip));
+    std::string baseName = makeFriendlyCameraName(dev, res);
 
     if (!res.ok || res.profiles.empty()) {
         CameraEntry cam;
@@ -1231,7 +1416,6 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
         return out;
     }
 
-    // Check if profiles belong to multi-channel DVR with ?channel=N&subtype=S (Intelbras / Dahua)
     std::map<int, std::vector<OnvifProfile>> byChannel;
     bool hasChannelParam = false;
     for (const auto& p : res.profiles) {
@@ -1242,7 +1426,7 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
         }
     }
 
-    if (hasChannelParam && byChannel.size() >= 1) {
+    if (hasChannelParam && !byChannel.empty()) {
         bool multiCh = (byChannel.size() > 1);
         for (auto& kv : byChannel) {
             int ch = kv.first;
@@ -1255,7 +1439,8 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
             });
 
             CameraEntry cam;
-            cam.id = "onvif_" + dev.ip + "_ch" + std::to_string(ch);
+            cam.id = multiCh ? ("onvif_" + dev.ip + "_ch" + std::to_string(ch))
+                             : ("onvif_" + dev.ip + "_" + std::to_string(dev.port));
             if (multiCh) {
                 char buf[128];
                 std::snprintf(buf, sizeof(buf), "%s - Cam %02d", baseName.c_str(), ch);
@@ -1271,6 +1456,7 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
             cam.ptzXaddr = res.ptzXaddr;
             cam.ptzProfileToken = list.front().token;
             cam.ptzSupported = res.ptzSupported || list.front().hasPtz;
+            cam.onvifAuthMode = res.authModeUsed;
             cam.username = res.usedUsername;
             cam.password = res.usedPassword;
             cam.manufacturer = res.manufacturer;
@@ -1289,7 +1475,6 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
         return out;
     }
 
-    // Single IP camera with 1-3 quality profiles (Main / Sub / Third stream) -> merge into 1 clean card!
     if (res.profiles.size() <= 3) {
         auto sorted = res.profiles;
         std::sort(sorted.begin(), sorted.end(), [](const OnvifProfile& a, const OnvifProfile& b) {
@@ -1307,6 +1492,7 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
         cam.ptzXaddr = res.ptzXaddr;
         cam.ptzProfileToken = sorted.front().token;
         cam.ptzSupported = res.ptzSupported || sorted.front().hasPtz;
+        cam.onvifAuthMode = res.authModeUsed;
         cam.username = res.usedUsername;
         cam.password = res.usedPassword;
         cam.manufacturer = res.manufacturer;
@@ -1321,7 +1507,6 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
         return out;
     }
 
-    // Generic multi-profile NVR/DVR without channel= query param
     for (std::size_t i = 0; i < res.profiles.size(); ++i) {
         const auto& prof = res.profiles[i];
         CameraEntry cam;
@@ -1335,6 +1520,7 @@ std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
         cam.ptzXaddr = res.ptzXaddr;
         cam.ptzProfileToken = prof.token;
         cam.ptzSupported = res.ptzSupported || prof.hasPtz;
+        cam.onvifAuthMode = res.authModeUsed;
         cam.username = res.usedUsername;
         cam.password = res.usedPassword;
         cam.manufacturer = res.manufacturer;
@@ -1354,7 +1540,8 @@ PtzResult ptzContinuousMove(const std::string& ptzXaddr,
                             const std::string& password,
                             float panX,
                             float tiltY,
-                            float zoom) {
+                            float zoom,
+                            int authMode) {
     if (ptzXaddr.empty() || profileToken.empty()) return PtzResult::Failed;
 
     std::ostringstream vel;
@@ -1375,13 +1562,13 @@ PtzResult ptzContinuousMove(const std::string& ptzXaddr,
          << "<tptz:Timeout>PT2S</tptz:Timeout>"
          << "</tptz:ContinuousMove>";
 
-    std::string env = buildSoapEnvelope(body.str(), username, password, "");
-    SoapResponse resp = sendSoapRequest(
+    AuthMode mode = static_cast<AuthMode>(std::max(0, std::min(2, authMode)));
+    SoapResponse resp = sendSoapSmart(
         ptzXaddr,
         "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove",
-        env, username, password, 2);
+        body.str(), username, password, "", mode, 2);
 
-    if (resp.curlOk && resp.httpCode == 200) {
+    if (isSoapSuccess(resp)) {
         return PtzResult::Ok;
     }
     if (resp.body.find("ActionNotSupported") != std::string::npos ||
@@ -1398,7 +1585,8 @@ PtzResult ptzRelativeMove(const std::string& ptzXaddr,
                           const std::string& password,
                           float panDelta,
                           float tiltDelta,
-                          float zoomDelta) {
+                          float zoomDelta,
+                          int authMode) {
     if (ptzXaddr.empty() || profileToken.empty()) return PtzResult::Failed;
 
     std::ostringstream trans;
@@ -1418,19 +1606,20 @@ PtzResult ptzRelativeMove(const std::string& ptzXaddr,
          << "<tptz:Translation>" << trans.str() << "</tptz:Translation>"
          << "</tptz:RelativeMove>";
 
-    std::string env = buildSoapEnvelope(body.str(), username, password, "");
-    SoapResponse resp = sendSoapRequest(
+    AuthMode mode = static_cast<AuthMode>(std::max(0, std::min(2, authMode)));
+    SoapResponse resp = sendSoapSmart(
         ptzXaddr,
         "http://www.onvif.org/ver20/ptz/wsdl/RelativeMove",
-        env, username, password, 2);
+        body.str(), username, password, "", mode, 2);
 
-    return (resp.curlOk && resp.httpCode == 200) ? PtzResult::Ok : PtzResult::Failed;
+    return isSoapSuccess(resp) ? PtzResult::Ok : PtzResult::Failed;
 }
 
 bool ptzStop(const std::string& ptzXaddr,
              const std::string& profileToken,
              const std::string& username,
-             const std::string& password) {
+             const std::string& password,
+             int authMode) {
     if (ptzXaddr.empty() || profileToken.empty()) return false;
 
     std::ostringstream body;
@@ -1440,18 +1629,19 @@ bool ptzStop(const std::string& ptzXaddr,
          << "<tptz:Zoom>true</tptz:Zoom>"
          << "</tptz:Stop>";
 
-    std::string env = buildSoapEnvelope(body.str(), username, password, "");
-    SoapResponse resp = sendSoapRequest(
+    AuthMode mode = static_cast<AuthMode>(std::max(0, std::min(2, authMode)));
+    SoapResponse resp = sendSoapSmart(
         ptzXaddr,
         "http://www.onvif.org/ver20/ptz/wsdl/Stop",
-        env, username, password, 2);
-    return resp.curlOk && resp.httpCode == 200;
+        body.str(), username, password, "", mode, 2);
+    return isSoapSuccess(resp);
 }
 
 bool ptzGotoHome(const std::string& ptzXaddr,
                  const std::string& profileToken,
                  const std::string& username,
-                 const std::string& password) {
+                 const std::string& password,
+                 int authMode) {
     if (ptzXaddr.empty() || profileToken.empty()) return false;
 
     std::ostringstream body;
@@ -1459,12 +1649,67 @@ bool ptzGotoHome(const std::string& ptzXaddr,
          << "<tptz:ProfileToken>" << xmlEscape(profileToken) << "</tptz:ProfileToken>"
          << "</tptz:GotoHomePosition>";
 
-    std::string env = buildSoapEnvelope(body.str(), username, password, "");
-    SoapResponse resp = sendSoapRequest(
+    AuthMode mode = static_cast<AuthMode>(std::max(0, std::min(2, authMode)));
+    SoapResponse resp = sendSoapSmart(
         ptzXaddr,
         "http://www.onvif.org/ver20/ptz/wsdl/GotoHomePosition",
-        env, username, password, 2);
-    return resp.curlOk && resp.httpCode == 200;
+        body.str(), username, password, "", mode, 2);
+    return isSoapSuccess(resp);
+}
+
+std::vector<PtzPreset> ptzGetPresets(const std::string& ptzXaddr,
+                                     const std::string& profileToken,
+                                     const std::string& username,
+                                     const std::string& password,
+                                     int authMode) {
+    std::vector<PtzPreset> list;
+    if (ptzXaddr.empty() || profileToken.empty()) return list;
+
+    std::ostringstream body;
+    body << "<tptz:GetPresets>"
+         << "<tptz:ProfileToken>" << xmlEscape(profileToken) << "</tptz:ProfileToken>"
+         << "</tptz:GetPresets>";
+
+    AuthMode mode = static_cast<AuthMode>(std::max(0, std::min(2, authMode)));
+    SoapResponse resp = sendSoapSmart(
+        ptzXaddr,
+        "http://www.onvif.org/ver20/ptz/wsdl/GetPresets",
+        body.str(), username, password, "", mode, 3);
+    if (!isSoapSuccess(resp)) return list;
+
+    auto blocks = extractBlocks(resp.body, "Preset");
+    for (const auto& blk : blocks) {
+        PtzPreset p;
+        p.token = extractAttribute(blk.openTag, "token");
+        if (p.token.empty()) continue;
+        extractTagValue(blk.innerXml, "Name", p.name);
+        if (p.name.empty()) p.name = "Preset " + p.token;
+        list.push_back(std::move(p));
+        if (list.size() >= 16) break;
+    }
+    return list;
+}
+
+bool ptzGotoPreset(const std::string& ptzXaddr,
+                   const std::string& profileToken,
+                   const std::string& presetToken,
+                   const std::string& username,
+                   const std::string& password,
+                   int authMode) {
+    if (ptzXaddr.empty() || profileToken.empty() || presetToken.empty()) return false;
+
+    std::ostringstream body;
+    body << "<tptz:GotoPreset>"
+         << "<tptz:ProfileToken>" << xmlEscape(profileToken) << "</tptz:ProfileToken>"
+         << "<tptz:PresetToken>" << xmlEscape(presetToken) << "</tptz:PresetToken>"
+         << "</tptz:GotoPreset>";
+
+    AuthMode mode = static_cast<AuthMode>(std::max(0, std::min(2, authMode)));
+    SoapResponse resp = sendSoapSmart(
+        ptzXaddr,
+        "http://www.onvif.org/ver20/ptz/wsdl/GotoPreset",
+        body.str(), username, password, "", mode, 2);
+    return isSoapSuccess(resp);
 }
 
 } // namespace onvif

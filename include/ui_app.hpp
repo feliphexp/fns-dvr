@@ -60,7 +60,9 @@ private:
         None,
         Move,
         Stop,
-        Home
+        Home,
+        LoadPresets,
+        GotoPreset
     };
 
     struct PtzCommand {
@@ -68,8 +70,10 @@ private:
         int cameraIndex = -1;
         std::string ptzXaddr;
         std::string profileToken;
+        std::string presetToken;
         std::string username;
         std::string password;
+        int authMode = 0;
         bool useRelative = false;
         float pan = 0.0f;
         float tilt = 0.0f;
@@ -82,7 +86,12 @@ private:
     void drawText(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, int maxWidth = 0);
     int measureTextWidth(TTF_Font* font, const std::string& text);
     void clearTextCache();
-    void renderVideoSurface(VideoSurface& surf, const SDL_Rect& dstArea, bool stretchToFill);
+    void renderVideoSurface(VideoSurface& surf,
+                            const SDL_Rect& dstArea,
+                            bool stretchToFill,
+                            float digitalZoom = 1.0f,
+                            float panX = 0.5f,
+                            float panY = 0.5f);
     void renderPtzIndicator();
     void renderUpdateOverlay();
 
@@ -103,6 +112,7 @@ private:
 
     // Actions
     void startOnvifScan(bool autoOpenWhenDone = false);
+    void startAuthResolveAsync(int camIndex, const std::string& user, const std::string& pass, const std::string& customName, bool openOnSuccess);
     void startUpdateCheck(bool autoInstallIfAvailable, bool silentIfUpToDate);
     void startUpdateDownload(const std::string& downloadUrl, const std::string& versionTag);
     void pollAsyncTasks();
@@ -111,23 +121,27 @@ private:
     void openQuadGrid(int startPage);
     void restartActiveFullscreenStream();
     void stopAllStreams();
+    void captureSnapshot();
+    void stepAutoTour();
     void runIntelbrasWizard();
     void runManualRtspWizard();
     void runSettingsWizard();
-    void resolveCameraCredentialsAndOpen(int camIndex);
+    void editCameraCredentialsWizard(int camIndex, bool openOnSuccess);
     void deleteSelectedCamera();
-    void updateLocalIp();
+    void updateSystemStatus();
+    void setKeepAwake(bool keepAwake);
     void showToast(const std::string& msg, bool isError = false, int durationMs = 3500);
 
-    // Dedicated PTZ worker (large stack + guaranteed Stop delivery)
+    // Dedicated PTZ worker (large stack + guaranteed Stop delivery + presets)
     void startPtzWorker();
     void stopPtzWorker();
-    void enqueuePtzCommand(PtzCmdType type, float pan = 0.0f, float tilt = 0.0f, float zoom = 0.0f);
+    void enqueuePtzCommand(PtzCmdType type, float pan = 0.0f, float tilt = 0.0f, float zoom = 0.0f, const std::string& presetToken = "");
     bool activeCameraHasPtz() const;
 
     bool initialized_ = false;
     bool exitRequested_ = false;
     bool isAppletMode_ = false;
+    bool keepAwakeActive_ = false;
     bool pendingAutoOpen_ = false;
     int frameCounter_ = 0;
 
@@ -156,7 +170,19 @@ private:
     int64_t hudVisibleUntilMs_ = 0;
     bool zlUsedForZoom_ = false;
 
-    // PTZ worker & visual feedback state
+    // Digital Zoom & Pan (for non-PTZ cameras!)
+    float digitalZoom_ = 1.0f;
+    float digitalPanX_ = 0.5f;
+    float digitalPanY_ = 0.5f;
+
+    // Auto-Tour / Patrol Mode
+    bool tourActive_ = false;
+    int64_t tourNextSwitchMs_ = 0;
+
+    // Snapshot flash feedback
+    int64_t snapshotFlashUntilMs_ = 0;
+
+    // PTZ worker, presets & visual feedback
     sys_utils::StackThread ptzWorker_;
     std::mutex ptzMutex_;
     std::condition_variable ptzCv_;
@@ -170,6 +196,8 @@ private:
     float ptzLastZoom_ = 0.0f;
     int64_t ptzHudUntilMs_ = 0;
     std::atomic<int> ptzMarkRelativeCamIdx_{-1};
+    std::vector<onvif::PtzPreset> activePtzPresets_;
+    int activePtzPresetIdx_ = -1;
 
     // Quad Grid state
     std::array<VideoSurface, 4> quadSurfaces_;
@@ -187,6 +215,20 @@ private:
     std::vector<CameraEntry> scanResults_;
     std::string scanSummaryMsg_;
 
+    // Async Single-Camera Auth/Credential resolver
+    sys_utils::StackThread authThread_;
+    std::atomic<bool> authBusy_{false};
+    std::mutex authMutex_;
+    std::string authProgressText_;
+    bool authDoneReady_ = false;
+    bool authSuccess_ = false;
+    bool authOpenOnSuccess_ = false;
+    int authTargetCamIdx_ = -1;
+    std::string authUserUsed_;
+    std::string authPassUsed_;
+    std::string authResultMsg_;
+    std::vector<CameraEntry> authBuiltEntries_;
+
     // Async GitHub Releases Auto-Updater state
     sys_utils::StackThread updateThread_;
     std::atomic<bool> updateBusy_{false};
@@ -203,10 +245,13 @@ private:
     bool updateInstallSuccess_ = false;
     std::string updateInstallMsg_;
 
-    // Network info & Toast
+    // System status (Wi-Fi, Battery, Clock) & Toast
     std::string localIpStr_ = "Sem Wi-Fi";
     bool wifiConnected_ = false;
-    int64_t lastIpCheckMs_ = 0;
+    u32 batteryPct_ = 100;
+    bool batteryCharging_ = false;
+    std::string clockStr_ = "--:--";
+    int64_t lastSysCheckMs_ = 0;
 
     std::string toastMsg_;
     bool toastError_ = false;

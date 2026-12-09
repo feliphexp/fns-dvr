@@ -22,7 +22,7 @@ jobs:
       - name: Install Switch portlibs
         run: |
           dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --noconfirm switch-ffmpeg switch-curl switch-sdl2 switch-sdl2_ttf switch-mbedtls
+          dkp-pacman -S --noconfirm switch-ffmpeg switch-curl switch-sdl2 switch-sdl2_ttf switch-mbedtls switch-libjpeg-turbo
 
       - name: Build fns-dvr.nro
         run: |

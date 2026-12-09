@@ -100,8 +100,9 @@ bool load(AppSettings& settings, std::vector<CameraEntry>& cameras) {
             else if (key == "stretch_fill") settings.stretchToFill = (val == "1" || val == "true");
             else if (key == "auto_reconnect") settings.autoReconnect = (val != "0" && val != "false");
             else if (key == "auto_open") settings.autoOpenOnStart = (val != "0" && val != "false");
-            else if (key == "github_repo") settings.githubRepo = val;
+            else if (key == "github_repo") { if (!val.empty()) settings.githubRepo = val; }
             else if (key == "auto_update") settings.autoUpdateOnStart = (val != "0" && val != "false");
+            else if (key == "tour_interval") settings.tourIntervalSec = std::max(4, std::min(120, parseIntSafe(val, 10)));
         } else if (section == Section::Camera) {
             hasCamera = true;
             if (key == "id") current.id = val;
@@ -123,6 +124,8 @@ bool load(AppSettings& settings, std::vector<CameraEntry>& cameras) {
             else if (key == "resolved") current.onvifResolved = (val == "1" || val == "true");
             else if (key == "ptz_supported") current.ptzSupported = (val == "1" || val == "true");
             else if (key == "ptz_relative") current.ptzUseRelative = (val == "1" || val == "true");
+            else if (key == "favorite") current.favorite = (val == "1" || val == "true");
+            else if (key == "auth_mode") current.onvifAuthMode = parseIntSafe(val, 0);
             else if (key == "source") {
                 if (val == "onvif") current.source = CameraSource::ONVIF;
                 else if (val == "intelbras") current.source = CameraSource::IntelbrasDVR;
@@ -156,7 +159,8 @@ bool save(const AppSettings& settings, const std::vector<CameraEntry>& cameras) 
     out << "auto_reconnect=" << (settings.autoReconnect ? "1" : "0") << "\n";
     out << "auto_open=" << (settings.autoOpenOnStart ? "1" : "0") << "\n";
     out << "github_repo=" << sanitizeLine(settings.githubRepo) << "\n";
-    out << "auto_update=" << (settings.autoUpdateOnStart ? "1" : "0") << "\n\n";
+    out << "auto_update=" << (settings.autoUpdateOnStart ? "1" : "0") << "\n";
+    out << "tour_interval=" << settings.tourIntervalSec << "\n\n";
 
     for (const auto& cam : cameras) {
         out << "[camera]\n";
@@ -179,6 +183,8 @@ bool save(const AppSettings& settings, const std::vector<CameraEntry>& cameras) 
         out << "resolved=" << (cam.onvifResolved ? "1" : "0") << "\n";
         out << "ptz_supported=" << ((cam.ptzSupported || !cam.ptzXaddr.empty()) ? "1" : "0") << "\n";
         out << "ptz_relative=" << (cam.ptzUseRelative ? "1" : "0") << "\n";
+        out << "favorite=" << (cam.favorite ? "1" : "0") << "\n";
+        out << "auth_mode=" << cam.onvifAuthMode << "\n";
         const char* srcStr = "manual";
         if (cam.source == CameraSource::ONVIF) srcStr = "onvif";
         else if (cam.source == CameraSource::IntelbrasDVR) srcStr = "intelbras";

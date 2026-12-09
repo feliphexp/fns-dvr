@@ -19,10 +19,16 @@ struct DiscoveredDevice {
     std::string scopes;
 };
 
+struct PtzPreset {
+    std::string token;
+    std::string name;
+};
+
 struct ResolveResult {
     bool ok = false;
     bool authFailed = false;
     int httpCode = 0;
+    int authModeUsed = 0; // 0=WSSE-Digest, 1=WSSE+HTTP-Digest, 2=WSSE-Text+Basic/Digest
     std::string errorMessage;
     std::string manufacturer;
     std::string model;
@@ -46,27 +52,26 @@ std::vector<DiscoveredDevice> discoverDevices(int timeoutMs = 2400,
                                               const std::atomic<bool>* cancelFlag = nullptr);
 
 // Active non-blocking TCP scanner on the Switch's local /24 subnet.
-// Finds cameras/DVRs that block UDP multicast (e.g. Tapo, ICSEE, Intelbras behind Wi-Fi AP).
 std::vector<DiscoveredDevice> discoverSubnetDevices(
     const std::string& localIp,
     const std::vector<DiscoveredDevice>& alreadyFound,
     const std::atomic<bool>* cancelFlag = nullptr,
     const std::function<void(const std::string&)>& progressCb = nullptr);
 
-// Queries an ONVIF device via libcurl (SOAP 1.2 + WS-Security UsernameToken)
-// to obtain device info, media/PTZ endpoints, profiles, and RTSP stream URIs.
+// Queries an ONVIF device via libcurl (multi-strategy WS-Security + HTTP Digest/Basic,
+// supporting both Media v10 and Media2 v20).
 ResolveResult resolveDevice(const std::string& deviceXaddr,
                             const std::string& username,
                             const std::string& password);
 
-// Tries preferred credentials first, then common factory defaults automatically,
-// and falls back to probing common RTSP endpoints if port 554 is open.
+// Tries preferred credentials first (strictly when tryFactoryDefaults == false),
+// or tries common factory defaults too, plus RTSP Digest/Basic direct fallback.
 ResolveResult autoResolveDevice(const DiscoveredDevice& dev,
                                 const std::string& preferredUser,
-                                const std::string& preferredPass);
+                                const std::string& preferredPass,
+                                bool tryFactoryDefaults = true);
 
-// Converts a DiscoveredDevice + ResolveResult into cleanly grouped CameraEntry list
-// (automatically pairs Main + Sub streams per channel on DVRs/NVRs).
+// Converts a DiscoveredDevice + ResolveResult into cleanly grouped & named CameraEntry list.
 std::vector<CameraEntry> buildCameraEntries(const DiscoveredDevice& dev,
                                             const ResolveResult& res);
 
@@ -77,7 +82,8 @@ PtzResult ptzContinuousMove(const std::string& ptzXaddr,
                             const std::string& password,
                             float panX,
                             float tiltY,
-                            float zoom = 0.0f);
+                            float zoom = 0.0f,
+                            int authMode = 0);
 
 // Fallback for motorized cameras that only implement RelativeMove
 PtzResult ptzRelativeMove(const std::string& ptzXaddr,
@@ -86,18 +92,36 @@ PtzResult ptzRelativeMove(const std::string& ptzXaddr,
                           const std::string& password,
                           float panDelta,
                           float tiltDelta,
-                          float zoomDelta = 0.0f);
+                          float zoomDelta = 0.0f,
+                          int authMode = 0);
 
 // Sends ONVIF PTZ Stop command via libcurl
 bool ptzStop(const std::string& ptzXaddr,
              const std::string& profileToken,
              const std::string& username,
-             const std::string& password);
+             const std::string& password,
+             int authMode = 0);
 
 // Sends ONVIF PTZ GotoHomePosition command via libcurl
 bool ptzGotoHome(const std::string& ptzXaddr,
                  const std::string& profileToken,
                  const std::string& username,
-                 const std::string& password);
+                 const std::string& password,
+                 int authMode = 0);
+
+// Queries saved PTZ Presets from the camera
+std::vector<PtzPreset> ptzGetPresets(const std::string& ptzXaddr,
+                                     const std::string& profileToken,
+                                     const std::string& username,
+                                     const std::string& password,
+                                     int authMode = 0);
+
+// Moves camera to a saved PTZ Preset token
+bool ptzGotoPreset(const std::string& ptzXaddr,
+                   const std::string& profileToken,
+                   const std::string& presetToken,
+                   const std::string& username,
+                   const std::string& password,
+                   int authMode = 0);
 
 } // namespace onvif

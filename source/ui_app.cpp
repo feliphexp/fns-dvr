@@ -1,6 +1,7 @@
 #include "ui_app.hpp"
 #include "config_store.hpp"
 #include "intelbras.hpp"
+#include "snapshot.hpp"
 #include "swkbd_helper.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <netinet/in.h>
 #include <sys/socket.h>
 
@@ -58,6 +60,19 @@ float applyDeadzone(float raw, float deadzone) {
     return (raw < 0.0f) ? -curved : curved;
 }
 
+std::string replaceRtspUrlCredentials(const std::string& url,
+                                      const std::string& user,
+                                      const std::string& pass) {
+    const std::string scheme = "rtsp://";
+    if (url.rfind(scheme, 0) != 0) return url;
+    std::string rest = url.substr(scheme.size());
+    std::size_t slashPos = rest.find('/');
+    std::string authority = (slashPos == std::string::npos) ? rest : rest.substr(0, slashPos);
+    std::size_t atPos = authority.find('@');
+    std::string hostAndPath = (atPos == std::string::npos) ? rest : rest.substr(atPos + 1);
+    return intelbras::injectRtspCredentials(scheme + hostAndPath, user, pass);
+}
+
 } // namespace
 
 void UiApp::VideoSurface::resetTexture() {
@@ -81,6 +96,13 @@ void UiApp::VideoSurface::stopAndReset() {
 
 UiApp::~UiApp() {
     shutdown();
+}
+
+void UiApp::setKeepAwake(bool keepAwake) {
+    if (keepAwakeActive_ != keepAwake) {
+        appletSetMediaPlaybackState(keepAwake);
+        keepAwakeActive_ = keepAwake;
+    }
 }
 
 bool UiApp::init() {
@@ -131,14 +153,13 @@ bool UiApp::init() {
     startPtzWorker();
 
     config_store::load(settings_, cameras_);
-    updateLocalIp();
+    updateSystemStatus();
 
     int readyCount = 0;
     for (const auto& c : cameras_) {
         if (!c.mainRtspUrl.empty() || !c.subRtspUrl.empty()) ++readyCount;
     }
 
-    // Schedule auto-open on frame 2 (after EGL/SDL renders cleanly)
     if (readyCount > 0 && settings_.autoOpenOnStart) {
         pendingAutoOpen_ = true;
     } else if (cameras_.empty() && wifiConnected_) {
@@ -148,14 +169,13 @@ bool UiApp::init() {
         showToast("Conecte o Wi-Fi e pressione [Y] para configuracao automatica.", true, 5000);
     }
 
-    // Check GitHub Releases automatically if repository is configured
     if (wifiConnected_ && !settings_.githubRepo.empty()) {
         startUpdateCheck(settings_.autoUpdateOnStart, true);
     }
 
     initialized_ = true;
-    sys_utils::logMsg("INFO", "UiApp::init concluido (%zu cameras, wifi=%d, repo='%s')",
-                      cameras_.size(), wifiConnected_ ? 1 : 0, settings_.githubRepo.c_str());
+    sys_utils::logMsg("INFO", "UiApp::init v%s concluido (%zu cameras, wifi=%d, repo='%s')",
+                      APP_VERSION, cameras_.size(), wifiConnected_ ? 1 : 0, settings_.githubRepo.c_str());
     return true;
 }
 
@@ -163,8 +183,12 @@ void UiApp::shutdown() {
     if (!initialized_ && !window_ && !renderer_) return;
     initialized_ = false;
 
+    setKeepAwake(false);
+
     scanCancel_.store(true);
     scanThread_.join();
+
+    authThread_.join();
 
     updateCancel_.store(true);
     updateThread_.join();
@@ -201,23 +225,30 @@ void UiApp::startPtzWorker() {
             if (cmd.ptzXaddr.empty() || cmd.profileToken.empty()) continue;
 
             if (cmd.type == PtzCmdType::Stop) {
-                onvif::ptzStop(cmd.ptzXaddr, cmd.profileToken, cmd.username, cmd.password);
+                onvif::ptzStop(cmd.ptzXaddr, cmd.profileToken, cmd.username, cmd.password, cmd.authMode);
             } else if (cmd.type == PtzCmdType::Home) {
-                onvif::ptzGotoHome(cmd.ptzXaddr, cmd.profileToken, cmd.username, cmd.password);
+                onvif::ptzGotoHome(cmd.ptzXaddr, cmd.profileToken, cmd.username, cmd.password, cmd.authMode);
+            } else if (cmd.type == PtzCmdType::LoadPresets) {
+                auto presets = onvif::ptzGetPresets(cmd.ptzXaddr, cmd.profileToken, cmd.username, cmd.password, cmd.authMode);
+                std::lock_guard<std::mutex> lk(ptzMutex_);
+                activePtzPresets_ = std::move(presets);
+                activePtzPresetIdx_ = -1;
+            } else if (cmd.type == PtzCmdType::GotoPreset) {
+                onvif::ptzGotoPreset(cmd.ptzXaddr, cmd.profileToken, cmd.presetToken, cmd.username, cmd.password, cmd.authMode);
             } else if (cmd.type == PtzCmdType::Move) {
                 if (cmd.useRelative) {
                     onvif::ptzRelativeMove(cmd.ptzXaddr, cmd.profileToken,
                                            cmd.username, cmd.password,
-                                           cmd.pan * 0.12f, cmd.tilt * 0.12f, cmd.zoom * 0.08f);
+                                           cmd.pan * 0.12f, cmd.tilt * 0.12f, cmd.zoom * 0.08f, cmd.authMode);
                 } else {
                     auto r = onvif::ptzContinuousMove(cmd.ptzXaddr, cmd.profileToken,
                                                       cmd.username, cmd.password,
-                                                      cmd.pan, cmd.tilt, cmd.zoom);
+                                                      cmd.pan, cmd.tilt, cmd.zoom, cmd.authMode);
                     if (r == onvif::PtzResult::NotSupported) {
                         ptzMarkRelativeCamIdx_.store(cmd.cameraIndex);
                         onvif::ptzRelativeMove(cmd.ptzXaddr, cmd.profileToken,
                                                cmd.username, cmd.password,
-                                               cmd.pan * 0.12f, cmd.tilt * 0.12f, cmd.zoom * 0.08f);
+                                               cmd.pan * 0.12f, cmd.tilt * 0.12f, cmd.zoom * 0.08f, cmd.authMode);
                     }
                 }
             }
@@ -240,7 +271,7 @@ bool UiApp::activeCameraHasPtz() const {
     return (cam.ptzSupported || !cam.ptzXaddr.empty()) && !cam.ptzXaddr.empty() && !cam.ptzProfileToken.empty();
 }
 
-void UiApp::enqueuePtzCommand(PtzCmdType type, float pan, float tilt, float zoom) {
+void UiApp::enqueuePtzCommand(PtzCmdType type, float pan, float tilt, float zoom, const std::string& presetToken) {
     if (!activeCameraHasPtz()) return;
     const auto& cam = cameras_[activeCamIndex_];
 
@@ -249,8 +280,10 @@ void UiApp::enqueuePtzCommand(PtzCmdType type, float pan, float tilt, float zoom
     cmd.cameraIndex = activeCamIndex_;
     cmd.ptzXaddr = cam.ptzXaddr;
     cmd.profileToken = cam.ptzProfileToken;
+    cmd.presetToken = presetToken;
     cmd.username = cam.username.empty() ? settings_.defaultUser : cam.username;
     cmd.password = cam.password.empty() ? settings_.defaultPass : cam.password;
+    cmd.authMode = cam.onvifAuthMode;
     cmd.useRelative = cam.ptzUseRelative;
     cmd.pan = pan;
     cmd.tilt = tilt;
@@ -336,7 +369,8 @@ void UiApp::showToast(const std::string& msg, bool isError, int durationMs) {
     toastUntilMs_ = nowMs() + durationMs;
 }
 
-void UiApp::updateLocalIp() {
+void UiApp::updateSystemStatus() {
+    // Local Wi-Fi IP
     u32 ip = 0;
     Result rc = nifmGetCurrentIpAddress(&ip);
     if (R_SUCCEEDED(rc) && ip != 0) {
@@ -350,10 +384,34 @@ void UiApp::updateLocalIp() {
         localIpStr_ = "Sem Wi-Fi";
         wifiConnected_ = false;
     }
-    lastIpCheckMs_ = nowMs();
+
+    // Battery & Charger state
+    u32 pct = 100;
+    if (R_SUCCEEDED(psmGetBatteryChargePercentage(&pct))) {
+        batteryPct_ = pct;
+    }
+    PsmChargerType ct = PsmChargerType_Unconnected;
+    if (R_SUCCEEDED(psmGetChargerType(&ct))) {
+        batteryCharging_ = (ct != PsmChargerType_Unconnected);
+    }
+
+    // Local Clock HH:MM
+    std::time_t now = std::time(nullptr);
+    std::tm t{};
+    localtime_r(&now, &t);
+    char tbuf[16];
+    std::snprintf(tbuf, sizeof(tbuf), "%02d:%02d", t.tm_hour, t.tm_min);
+    clockStr_ = tbuf;
+
+    lastSysCheckMs_ = nowMs();
 }
 
-void UiApp::renderVideoSurface(VideoSurface& surf, const SDL_Rect& dstArea, bool stretchToFill) {
+void UiApp::renderVideoSurface(VideoSurface& surf,
+                               const SDL_Rect& dstArea,
+                               bool stretchToFill,
+                               float digitalZoom,
+                               float panX,
+                               float panY) {
     if (!surf.player) return;
 
     int fw = 0, fh = 0;
@@ -389,51 +447,79 @@ void UiApp::renderVideoSurface(VideoSurface& surf, const SDL_Rect& dstArea, bool
     }
 
     if (surf.texture && surf.texW > 0 && surf.texH > 0) {
+        SDL_Rect src{0, 0, surf.texW, surf.texH};
+        if (digitalZoom > 1.01f) {
+            int cropW = std::max(32, static_cast<int>(surf.texW / digitalZoom));
+            int cropH = std::max(32, static_cast<int>(surf.texH / digitalZoom));
+            int maxX = std::max(0, surf.texW - cropW);
+            int maxY = std::max(0, surf.texH - cropH);
+            src.x = std::max(0, std::min(maxX, static_cast<int>(panX * maxX)));
+            src.y = std::max(0, std::min(maxY, static_cast<int>(panY * maxY)));
+            src.w = cropW;
+            src.h = cropH;
+        }
+
         SDL_Rect dst = dstArea;
         if (!stretchToFill) {
-            double scaleX = static_cast<double>(dstArea.w) / static_cast<double>(surf.texW);
-            double scaleY = static_cast<double>(dstArea.h) / static_cast<double>(surf.texH);
+            double scaleX = static_cast<double>(dstArea.w) / static_cast<double>(src.w);
+            double scaleY = static_cast<double>(dstArea.h) / static_cast<double>(src.h);
             double scale = std::min(scaleX, scaleY);
-            dst.w = static_cast<int>(surf.texW * scale);
-            dst.h = static_cast<int>(surf.texH * scale);
+            dst.w = static_cast<int>(src.w * scale);
+            dst.h = static_cast<int>(src.h * scale);
             dst.x = dstArea.x + (dstArea.w - dst.w) / 2;
             dst.y = dstArea.y + (dstArea.h - dst.h) / 2;
         }
-        SDL_RenderCopy(renderer_, surf.texture, nullptr, &dst);
+        SDL_RenderCopy(renderer_, surf.texture, &src, &dst);
     }
 }
 
 void UiApp::renderPtzIndicator() {
-    if (!activeCameraHasPtz()) return;
+    if (!activeCameraHasPtz()) {
+        // Digital zoom indicator for fixed cameras
+        if (digitalZoom_ > 1.02f) {
+            const int boxW = 148;
+            const int boxH = 54;
+            const int x = kScreenW - boxW - 22;
+            const int y = kScreenH - boxH - 64;
+            drawRect(x, y, boxW, boxH, kColOverlay);
+            drawOutline(x, y, boxW, boxH, kColCyan, 2);
+            char zbuf[32];
+            std::snprintf(zbuf, sizeof(zbuf), "ZOOM %.1fx", digitalZoom_);
+            drawText(fontMed_, zbuf, x + 20, y + 8, kColCyan);
+            drawText(fontSmall_, "[R3] Resetar", x + 22, y + 32, kColMuted);
+        }
+        return;
+    }
+
     if (!ptzMoving_ && nowMs() > ptzHudUntilMs_) return;
 
-    const int boxW = 148;
-    const int boxH = 118;
+    const int boxW = 156;
+    const int boxH = 122;
     const int x = kScreenW - boxW - 22;
     const int y = kScreenH - boxH - 64;
 
     drawRect(x, y, boxW, boxH, kColOverlay);
     drawOutline(x, y, boxW, boxH, ptzMoving_ ? kColCyan : kColBorder, 2);
 
-    drawText(fontSmall_, "PTZ ANALOGICO", x + 18, y + 8, kColCyan);
+    drawText(fontSmall_, "PTZ ANALOGICO", x + 20, y + 8, kColCyan);
 
     SDL_Color colUp    = (ptzLastTilt_ > 0.15f)  ? kColCyan : kColMuted;
     SDL_Color colDown  = (ptzLastTilt_ < -0.15f) ? kColCyan : kColMuted;
     SDL_Color colLeft  = (ptzLastPan_ < -0.15f)  ? kColCyan : kColMuted;
     SDL_Color colRight = (ptzLastPan_ > 0.15f)   ? kColCyan : kColMuted;
 
-    drawText(fontMed_, "^", x + 68, y + 28, colUp);
-    drawText(fontMed_, "v", x + 68, y + 66, colDown);
-    drawText(fontMed_, "<", x + 36, y + 47, colLeft);
-    drawText(fontMed_, ">", x + 98, y + 47, colRight);
-    drawRect(x + 67, y + 54, 14, 14, ptzMoving_ ? kColGreen : kColBorder);
+    drawText(fontMed_, "^", x + 72, y + 28, colUp);
+    drawText(fontMed_, "v", x + 72, y + 66, colDown);
+    drawText(fontMed_, "<", x + 40, y + 47, colLeft);
+    drawText(fontMed_, ">", x + 102, y + 47, colRight);
+    drawRect(x + 71, y + 54, 14, 14, ptzMoving_ ? kColGreen : kColBorder);
 
     if (ptzLastZoom_ > 0.1f) {
-        drawText(fontSmall_, "ZOOM +", x + 46, y + 92, kColGreen);
+        drawText(fontSmall_, "ZOOM +", x + 50, y + 94, kColGreen);
     } else if (ptzLastZoom_ < -0.1f) {
-        drawText(fontSmall_, "ZOOM -", x + 46, y + 92, kColAmber);
+        drawText(fontSmall_, "ZOOM -", x + 50, y + 94, kColAmber);
     } else {
-        drawText(fontSmall_, "[R3] Centro", x + 32, y + 92, kColMuted);
+        drawText(fontSmall_, "[R3] Home  [L3] Preset", x + 8, y + 94, kColMuted, boxW - 16);
     }
 }
 
@@ -476,6 +562,46 @@ void UiApp::stopAllStreams() {
         tile.stopAndReset();
     }
     activeCamIndex_ = -1;
+    tourActive_ = false;
+    setKeepAwake(false);
+}
+
+void UiApp::captureSnapshot() {
+    if (activeCamIndex_ < 0 || activeCamIndex_ >= static_cast<int>(cameras_.size())) return;
+    if (singleSurface_.texW < 16 || singleSurface_.texH < 16 || singleSurface_.yBuf.empty()) {
+        showToast("Aguarde o video carregar para capturar foto.", true, 2200);
+        return;
+    }
+    std::string savedPath;
+    bool ok = snapshot::saveYuv420pAsJpeg(singleSurface_.texW, singleSurface_.texH,
+                                          singleSurface_.yBuf, singleSurface_.uBuf, singleSurface_.vBuf,
+                                          cameras_[activeCamIndex_].name, savedPath);
+    if (ok) {
+        snapshotFlashUntilMs_ = nowMs() + 180;
+        showToast("Foto salva: " + savedPath, false, 3200);
+        sys_utils::logMsg("SNAP", "Snapshot salvo em %s", savedPath.c_str());
+    } else {
+        showToast("Falha ao salvar foto no cartao SD.", true, 2500);
+    }
+}
+
+void UiApp::stepAutoTour() {
+    if (!tourActive_ || mode_ != ViewMode::Fullscreen || cameras_.size() < 2) return;
+    if (nowMs() < tourNextSwitchMs_) return;
+
+    int count = static_cast<int>(cameras_.size());
+    for (int step = 1; step <= count; ++step) {
+        int nextIdx = (activeCamIndex_ + step) % count;
+        if (!cameras_[nextIdx].mainRtspUrl.empty() || !cameras_[nextIdx].subRtspUrl.empty()) {
+            selectedIndex_ = nextIdx;
+            bool keepTour = tourActive_;
+            openFullscreen(nextIdx);
+            tourActive_ = keepTour;
+            tourNextSwitchMs_ = nowMs() + settings_.tourIntervalSec * 1000;
+            return;
+        }
+    }
+    tourNextSwitchMs_ = nowMs() + settings_.tourIntervalSec * 1000;
 }
 
 void UiApp::autoOpenReadyCameras() {
@@ -491,7 +617,6 @@ void UiApp::autoOpenReadyCameras() {
         selectedIndex_ = firstReady;
         openFullscreen(firstReady);
     } else if (readyCount >= 2) {
-        // In Applet mode with limited RAM, open first camera fullscreen safely instead of 4 concurrent streams
         if (isAppletMode_) {
             selectedIndex_ = firstReady;
             openFullscreen(firstReady);
@@ -505,24 +630,38 @@ void UiApp::openFullscreen(int camIndex) {
     if (camIndex < 0 || camIndex >= static_cast<int>(cameras_.size())) return;
 
     const auto& cam = cameras_[camIndex];
-    if (cam.mainRtspUrl.empty() && cam.subRtspUrl.empty() && !cam.xaddr.empty()) {
-        resolveCameraCredentialsAndOpen(camIndex);
+    if (cam.mainRtspUrl.empty() && cam.subRtspUrl.empty()) {
+        editCameraCredentialsWizard(camIndex, true);
         return;
     }
 
     sys_utils::logMsg("UI", "Abrindo Fullscreen camIndex=%d (%s)", camIndex, cam.name.c_str());
 
+    bool wasTour = tourActive_;
     stopAllStreams();
+    tourActive_ = wasTour;
     activeCamIndex_ = camIndex;
     activeSubStream_ = false;
+    digitalZoom_ = 1.0f;
+    digitalPanX_ = 0.5f;
+    digitalPanY_ = 0.5f;
     mode_ = ViewMode::Fullscreen;
     hudVisibleUntilMs_ = nowMs() + 5000;
     ptzMoving_ = false;
     ptzLastPan_ = 0.0f;
     ptzLastTilt_ = 0.0f;
     ptzLastZoom_ = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(ptzMutex_);
+        activePtzPresets_.clear();
+        activePtzPresetIdx_ = -1;
+    }
+
+    setKeepAwake(true);
+
     if (activeCameraHasPtz()) {
         ptzHudUntilMs_ = nowMs() + 4500;
+        enqueuePtzCommand(PtzCmdType::LoadPresets);
     }
     restartActiveFullscreenStream();
 }
@@ -562,6 +701,7 @@ void UiApp::openQuadGrid(int startPage) {
     quadPage_ = startPage;
     quadSelectedTile_ = 0;
     mode_ = ViewMode::QuadGrid;
+    setKeepAwake(true);
 
     int tileMaxW = isAppletMode_ ? 480 : (kScreenW / 2);
     int tileMaxH = isAppletMode_ ? 270 : (kScreenH / 2);
@@ -591,7 +731,7 @@ void UiApp::startOnvifScan(bool autoOpenWhenDone) {
         return;
     }
     if (!wifiConnected_) {
-        updateLocalIp();
+        updateSystemStatus();
         if (!wifiConnected_) {
             showToast("Sem conexao Wi-Fi no Switch. Conecte-se a rede local.", true);
             return;
@@ -644,7 +784,7 @@ void UiApp::startOnvifScan(bool autoOpenWhenDone) {
                                     std::to_string(devices.size()) + "): " + dev.ip + "...";
             }
 
-            auto res = onvif::autoResolveDevice(dev, defUser, defPass);
+            auto res = onvif::autoResolveDevice(dev, defUser, defPass, true);
             if (!res.ok && !res.authFailed && dev.xaddr.empty()) {
                 continue;
             }
@@ -689,6 +829,101 @@ void UiApp::startOnvifScan(bool autoOpenWhenDone) {
     }
 }
 
+void UiApp::startAuthResolveAsync(int camIndex,
+                                  const std::string& user,
+                                  const std::string& pass,
+                                  const std::string& customName,
+                                  bool openOnSuccess) {
+    if (authBusy_.load() || camIndex < 0 || camIndex >= static_cast<int>(cameras_.size())) return;
+
+    CameraEntry camCopy = cameras_[camIndex];
+    authThread_.join();
+    authBusy_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(authMutex_);
+        authProgressText_ = "Autenticando " + (camCopy.ip.empty() ? camCopy.name : camCopy.ip) + " (ONVIF + RTSP)...";
+        authDoneReady_ = false;
+        authSuccess_ = false;
+        authOpenOnSuccess_ = openOnSuccess;
+        authTargetCamIdx_ = camIndex;
+        authUserUsed_ = user;
+        authPassUsed_ = pass;
+        authBuiltEntries_.clear();
+        authResultMsg_.clear();
+    }
+
+    bool started = authThread_.start(512 * 1024, [this, camCopy, user, pass, customName]() {
+        std::vector<CameraEntry> built;
+        bool ok = false;
+        std::string msg;
+
+        // If the camera has an IP or ONVIF XAddr, run full multi-strategy ONVIF + RTSP Digest resolver
+        if (!camCopy.xaddr.empty() || !camCopy.ip.empty()) {
+            onvif::DiscoveredDevice dev;
+            dev.ip = camCopy.ip;
+            dev.port = camCopy.onvifPort;
+            dev.rtspPort = camCopy.rtspPort > 0 ? camCopy.rtspPort : 554;
+            dev.hasRtspPort = true;
+            dev.xaddr = camCopy.xaddr;
+            dev.name = !customName.empty() ? customName : camCopy.name;
+            dev.hardware = camCopy.model;
+
+            auto res = onvif::autoResolveDevice(dev, user, pass, false);
+            if (res.ok && !res.profiles.empty()) {
+                built = onvif::buildCameraEntries(dev, res);
+                if (!customName.empty() && built.size() == 1) {
+                    built.front().name = customName;
+                }
+                ok = true;
+                msg = "Autenticado com sucesso! (" + std::to_string(built.size()) +
+                      (built.size() > 1 ? " canais)" : " camera)");
+            } else if (!camCopy.mainRtspUrl.empty()) {
+                // Fallback: update credentials directly in existing RTSP URLs
+                CameraEntry updated = camCopy;
+                if (!customName.empty()) updated.name = customName;
+                updated.username = user;
+                updated.password = pass;
+                updated.mainRtspUrl = replaceRtspUrlCredentials(camCopy.mainRtspUrl, user, pass);
+                if (!camCopy.subRtspUrl.empty()) {
+                    updated.subRtspUrl = replaceRtspUrlCredentials(camCopy.subRtspUrl, user, pass);
+                }
+                built.push_back(std::move(updated));
+                ok = true;
+                msg = "Credenciais atualizadas na URL RTSP!";
+            } else {
+                msg = res.errorMessage.empty()
+                          ? "Falha na autenticacao. Verifique usuario e senha/chave de acesso."
+                          : res.errorMessage;
+            }
+        } else {
+            // Manual RTSP URL without IP field
+            CameraEntry updated = camCopy;
+            if (!customName.empty()) updated.name = customName;
+            updated.username = user;
+            updated.password = pass;
+            updated.mainRtspUrl = replaceRtspUrlCredentials(camCopy.mainRtspUrl, user, pass);
+            if (!camCopy.subRtspUrl.empty()) {
+                updated.subRtspUrl = replaceRtspUrlCredentials(camCopy.subRtspUrl, user, pass);
+            }
+            built.push_back(std::move(updated));
+            ok = true;
+            msg = "Credenciais atualizadas!";
+        }
+
+        std::lock_guard<std::mutex> lk(authMutex_);
+        authSuccess_ = ok;
+        authBuiltEntries_ = std::move(built);
+        authResultMsg_ = msg;
+        authDoneReady_ = true;
+        authBusy_.store(false);
+    });
+
+    if (!started) {
+        authBusy_.store(false);
+        showToast("Falha ao iniciar autenticacao.", true);
+    }
+}
+
 void UiApp::startUpdateCheck(bool autoInstallIfAvailable, bool silentIfUpToDate) {
     if (updateBusy_.load()) {
         if (!silentIfUpToDate) showToast("Verificacao de atualizacao ja em andamento...", false, 2000);
@@ -696,12 +931,12 @@ void UiApp::startUpdateCheck(bool autoInstallIfAvailable, bool silentIfUpToDate)
     }
     if (settings_.githubRepo.empty()) {
         if (!silentIfUpToDate) {
-            showToast("Configure o repositorio GitHub em [-] Config/GitHub (ex: usuario/fns-dvr).", true, 4500);
+            showToast("Configure o repositorio GitHub em [-] Config/GitHub (ex: feliphexp/fns-dvr).", true, 4500);
         }
         return;
     }
     if (!wifiConnected_) {
-        updateLocalIp();
+        updateSystemStatus();
         if (!wifiConnected_) {
             if (!silentIfUpToDate) showToast("Sem Wi-Fi para verificar atualizacoes no GitHub.", true);
             return;
@@ -831,9 +1066,11 @@ void UiApp::pollAsyncTasks() {
                     ++readyInScan;
                 }
                 auto it = std::find_if(cameras_.begin(), cameras_.end(), [&](const CameraEntry& c) {
-                    return c.id == entry.id;
+                    return c.id == entry.id || (!entry.ip.empty() && c.ip == entry.ip && c.channel == entry.channel);
                 });
                 if (it != cameras_.end()) {
+                    // Don't overwrite a previously resolved camera with an unresolved entry!
+                    if (it->onvifResolved && !entry.onvifResolved) continue;
                     *it = entry;
                 } else {
                     cameras_.push_back(entry);
@@ -852,7 +1089,55 @@ void UiApp::pollAsyncTasks() {
         }
     }
 
-    // 2. Poll GitHub Release check result
+    // 2. Poll Async Single-Camera Auth result
+    {
+        bool authDone = false;
+        bool ok = false;
+        bool openAfter = false;
+        int idx = -1;
+        std::string userUsed, passUsed, msg;
+        std::vector<CameraEntry> built;
+
+        {
+            std::lock_guard<std::mutex> lk(authMutex_);
+            if (authDoneReady_) {
+                authDone = true;
+                ok = authSuccess_;
+                openAfter = authOpenOnSuccess_;
+                idx = authTargetCamIdx_;
+                userUsed = authUserUsed_;
+                passUsed = authPassUsed_;
+                msg = authResultMsg_;
+                built = std::move(authBuiltEntries_);
+                authDoneReady_ = false;
+            }
+        }
+
+        if (authDone) {
+            authThread_.join();
+            if (ok && !built.empty() && idx >= 0 && idx < static_cast<int>(cameras_.size())) {
+                settings_.defaultUser = userUsed;
+                settings_.defaultPass = passUsed;
+                cameras_[idx] = built.front();
+                for (std::size_t k = 1; k < built.size(); ++k) {
+                    auto it = std::find_if(cameras_.begin(), cameras_.end(), [&](const CameraEntry& c) {
+                        return c.id == built[k].id;
+                    });
+                    if (it != cameras_.end()) *it = built[k];
+                    else cameras_.push_back(built[k]);
+                }
+                config_store::save(settings_, cameras_);
+                showToast(msg, false, 3200);
+                if (openAfter && (!cameras_[idx].mainRtspUrl.empty() || !cameras_[idx].subRtspUrl.empty())) {
+                    openFullscreen(idx);
+                }
+            } else {
+                showToast(msg, true, 5000);
+            }
+        }
+    }
+
+    // 3. Poll GitHub Release check result
     {
         bool checkDone = false;
         github_updater::ReleaseInfo rel;
@@ -884,7 +1169,7 @@ void UiApp::pollAsyncTasks() {
         }
     }
 
-    // 3. Poll GitHub Update install result
+    // 4. Poll GitHub Update install result
     {
         bool installDone = false;
         bool success = false;
@@ -913,79 +1198,36 @@ void UiApp::pollAsyncTasks() {
     }
 }
 
-void UiApp::resolveCameraCredentialsAndOpen(int camIndex) {
+void UiApp::editCameraCredentialsWizard(int camIndex, bool openOnSuccess) {
     if (camIndex < 0 || camIndex >= static_cast<int>(cameras_.size())) return;
-    CameraEntry camCopy = cameras_[camIndex];
+    if (authBusy_.load()) {
+        showToast("Aguarde a autenticacao atual terminar...", false, 2000);
+        return;
+    }
 
-    std::string user = camCopy.username.empty() ? settings_.defaultUser : camCopy.username;
-    std::string pass = camCopy.password.empty() ? settings_.defaultPass : camCopy.password;
+    const CameraEntry& cam = cameras_[camIndex];
+    std::string user = cam.username.empty() ? settings_.defaultUser : cam.username;
+    std::string pass = cam.password.empty() ? settings_.defaultPass : cam.password;
+    std::string name = cam.name;
 
-    if (!swkbd_helper::promptText("Usuario da Camera/DVR (" + camCopy.ip + ")",
-                                  "Informe o usuario (sera salvo automaticamente)",
+    std::string label = cam.ip.empty() ? cam.name : (cam.name + " - " + cam.ip);
+    if (!swkbd_helper::promptText("Usuario (" + label + ")",
+                                  "Padrao: admin (texto visivel para conferir)",
                                   user, user, false, false, 64)) {
         return;
     }
-    if (!swkbd_helper::promptText("Senha da Camera/DVR (" + camCopy.ip + ")",
-                                  "Informe a senha (aplicada automaticamente nas pendentes)",
-                                  pass, pass, true, false, 64)) {
+    if (!swkbd_helper::promptText("Senha / Chave de Acesso (" + label + ")",
+                                  "Em Intelbras Mibo use a Chave de Acesso da etiqueta (maiusculas/numeros)",
+                                  pass, pass, false, false, 64)) {
         return;
     }
-
-    onvif::DiscoveredDevice dev;
-    dev.ip = camCopy.ip;
-    dev.port = camCopy.onvifPort;
-    dev.rtspPort = camCopy.rtspPort;
-    dev.hasRtspPort = true;
-    dev.xaddr = camCopy.xaddr;
-    dev.name = camCopy.name;
-
-    auto res = onvif::autoResolveDevice(dev, user, pass);
-    if (!res.ok || res.profiles.empty()) {
-        showToast("Falha na autenticacao: " + res.errorMessage, true, 4500);
-        return;
+    if (!openOnSuccess) {
+        swkbd_helper::promptText("Nome da Camera (Opcional)",
+                                 "Apelido exibido na lista e no HUD",
+                                 name, name, false, false, 48);
     }
 
-    settings_.defaultUser = user;
-    settings_.defaultPass = pass;
-
-    auto built = onvif::buildCameraEntries(dev, res);
-    if (!built.empty()) {
-        cameras_[camIndex] = built.front();
-        for (std::size_t k = 1; k < built.size(); ++k) {
-            auto it = std::find_if(cameras_.begin(), cameras_.end(), [&](const CameraEntry& c) {
-                return c.id == built[k].id;
-            });
-            if (it != cameras_.end()) *it = built[k];
-            else cameras_.push_back(built[k]);
-        }
-    }
-
-    for (std::size_t i = 0; i < cameras_.size(); ++i) {
-        if (static_cast<int>(i) == camIndex) continue;
-        if (!cameras_[i].onvifResolved && cameras_[i].mainRtspUrl.empty() && !cameras_[i].ip.empty()) {
-            onvif::DiscoveredDevice d2;
-            d2.ip = cameras_[i].ip;
-            d2.port = cameras_[i].onvifPort;
-            d2.rtspPort = cameras_[i].rtspPort;
-            d2.hasRtspPort = true;
-            d2.xaddr = cameras_[i].xaddr;
-            d2.name = cameras_[i].name;
-            auto r2 = onvif::autoResolveDevice(d2, user, pass);
-            if (r2.ok && !r2.profiles.empty()) {
-                auto b2 = onvif::buildCameraEntries(d2, r2);
-                if (!b2.empty()) {
-                    cameras_[i] = b2.front();
-                }
-            }
-        }
-    }
-
-    config_store::save(settings_, cameras_);
-    showToast("Camera configurada e salva automaticamente!", false, 2800);
-
-    if (!cameras_[camIndex].mainRtspUrl.empty() || !cameras_[camIndex].subRtspUrl.empty()) {
-        openFullscreen(camIndex);
-    }
+    startAuthResolveAsync(camIndex, user, pass, name, openOnSuccess);
 }
 
 void UiApp::runIntelbrasWizard() {
@@ -997,7 +1239,7 @@ void UiApp::runIntelbrasWizard() {
     std::string chStr = "4";
 
     if (!swkbd_helper::promptText("DVR Intelbras - IP Local",
-                                  "Ex: 192.168.1.100 (MHDX / NVD / Multi HD)",
+                                  "Ex: 192.168.68.100 (MHDX / NVD / Multi HD)",
                                   ip, ip, false, false, 64) || ip.empty()) {
         return;
     }
@@ -1012,8 +1254,8 @@ void UiApp::runIntelbrasWizard() {
         return;
     }
     if (!swkbd_helper::promptText("DVR Intelbras - Senha",
-                                  "Senha de acesso RTSP do DVR",
-                                  pass, pass, true, false, 64)) {
+                                  "Senha de acesso RTSP do DVR (visivel para conferir)",
+                                  pass, pass, false, false, 64)) {
         return;
     }
     if (!swkbd_helper::promptText("DVR Intelbras - Qtd. de Canais",
@@ -1086,11 +1328,11 @@ void UiApp::runSettingsWizard() {
     }
     if (!swkbd_helper::promptText("Credenciais ONVIF Padrao - Senha",
                                   "Usada automaticamente na busca da rede local",
-                                  pass, pass, true, false, 64)) {
+                                  pass, pass, false, false, 64)) {
         return;
     }
     swkbd_helper::promptText("Repositorio GitHub (Auto-Update)",
-                             "Ex: seu-usuario/fns-dvr (deixe vazio para desativar)",
+                             "Ex: feliphexp/fns-dvr (deixe vazio para desativar)",
                              repo, repo, false, false, 128);
 
     settings_.defaultUser = user;
@@ -1131,29 +1373,42 @@ void UiApp::renderBrowser() {
     drawText(fontTitle_, "FNS DVR", 38, 15, kColWhite);
     drawText(fontSmall_, "v" APP_VERSION "  |  ONVIF / RTSP / PTZ", 168, 24, kColMuted);
 
-    // Applet / Full RAM indicator
+    // Applet / Full RAM pill
     SDL_Color memCol = isAppletMode_ ? kColAmber : kColGreen;
-    drawRect(690, 16, 118, 32, kColCard);
-    drawOutline(690, 16, 118, 32, memCol, 1);
-    drawText(fontSmall_, isAppletMode_ ? "APPLET" : "FULL RAM", 708, 22, memCol);
+    drawRect(568, 16, 108, 32, kColCard);
+    drawOutline(568, 16, 108, 32, memCol, 1);
+    drawText(fontSmall_, isAppletMode_ ? "APPLET" : "FULL RAM", 582, 22, memCol);
 
+    // Wi-Fi IP pill
     std::string ipBadge = wifiConnected_ ? ("Wi-Fi: " + localIpStr_) : "Sem Wi-Fi";
     SDL_Color ipCol = wifiConnected_ ? kColGreen : kColRed;
-    drawRect(820, 16, 200, 32, kColCard);
-    drawOutline(820, 16, 200, 32, ipCol, 1);
-    drawText(fontSmall_, ipBadge, 834, 22, ipCol, 180);
+    drawRect(686, 16, 194, 32, kColCard);
+    drawOutline(686, 16, 194, 32, ipCol, 1);
+    drawText(fontSmall_, ipBadge, 698, 22, ipCol, 174);
 
+    // Transport | Decoder pill
     std::string modeBadge = std::string(settings_.transport == RtspTransport::TCP ? "TCP" : "UDP") +
                             " | " +
                             (settings_.decoderMode == DecoderMode::HardwareNVTegra ? "NVDEC" : "SW");
-    drawRect(1032, 16, 118, 32, kColCard);
-    drawOutline(1032, 16, 118, 32, kColBorder, 1);
-    drawText(fontSmall_, modeBadge, 1046, 22, kColCyan);
+    drawRect(890, 16, 114, 32, kColCard);
+    drawOutline(890, 16, 114, 32, kColBorder, 1);
+    drawText(fontSmall_, modeBadge, 904, 22, kColCyan);
 
+    // Battery & Clock pill
+    char sysBuf[48];
+    std::snprintf(sysBuf, sizeof(sysBuf), "%u%%%s  %s",
+                  batteryPct_, batteryCharging_ ? "+" : "", clockStr_.c_str());
+    SDL_Color batCol = (batteryPct_ <= 20 && !batteryCharging_) ? kColRed :
+                       (batteryCharging_ ? kColGreen : kColWhite);
+    drawRect(1014, 16, 134, 32, kColCard);
+    drawOutline(1014, 16, 134, 32, kColBorder, 1);
+    drawText(fontSmall_, sysBuf, 1026, 22, batCol);
+
+    // Camera count pill
     std::string countBadge = std::to_string(cameras_.size()) + " cams";
-    drawRect(1160, 16, 98, 32, kColCard);
-    drawOutline(1160, 16, 98, 32, kColBorder, 1);
-    drawText(fontSmall_, countBadge, 1176, 22, kColWhite);
+    drawRect(1158, 16, 100, 32, kColCard);
+    drawOutline(1158, 16, 100, 32, kColBorder, 1);
+    drawText(fontSmall_, countBadge, 1174, 22, kColWhite);
 
     int contentTop = 78;
 
@@ -1167,17 +1422,21 @@ void UiApp::renderBrowser() {
         contentTop += 50;
     }
 
-    if (scanning_.load()) {
+    if (scanning_.load() || authBusy_.load()) {
         drawRect(24, contentTop, kScreenW - 48, 46, {10, 35, 48, 255});
         drawOutline(24, contentTop, kScreenW - 48, 46, kColCyan, 2);
         std::string progress;
-        {
+        if (authBusy_.load()) {
+            std::lock_guard<std::mutex> lk(authMutex_);
+            progress = authProgressText_;
+        } else {
             std::lock_guard<std::mutex> lk(scanMutex_);
             progress = scanProgressText_;
         }
         int dots = static_cast<int>((nowMs() / 300) % 4);
         std::string anim(dots, '.');
-        drawText(fontMed_, "AUTO-CONFIGURANDO" + anim + "  " + progress, 42, contentTop + 11, kColCyan, kScreenW - 96);
+        std::string label = authBusy_.load() ? "AUTENTICANDO" : "AUTO-CONFIGURANDO";
+        drawText(fontMed_, label + anim + "  " + progress, 42, contentTop + 11, kColCyan, kScreenW - 96);
         contentTop += 58;
     }
 
@@ -1195,8 +1454,8 @@ void UiApp::renderBrowser() {
         if (scanning_.load()) {
             drawText(fontTitle_, "Procurando e configurando suas cameras...", boxX + 40, boxY + 38, kColCyan);
             drawText(fontMed_, "Aguarde alguns segundos. O FNS DVR detecta automaticamente:", boxX + 40, boxY + 90, kColWhite);
-            drawText(fontMed_, "- Cameras ONVIF e rotativas (PTZ controlavel pelo analogico)", boxX + 54, boxY + 138, kColMuted);
-            drawText(fontMed_, "- DVRs / NVRs Intelbras (MHDX, NVD) e streams RTSP na rede", boxX + 54, boxY + 174, kColMuted);
+            drawText(fontMed_, "- Cameras ONVIF (v1/v2) e rotativas PTZ (controle no analogico)", boxX + 54, boxY + 138, kColMuted);
+            drawText(fontMed_, "- DVRs / NVRs Intelbras (MHDX, NVD, Mibo) e streams RTSP", boxX + 54, boxY + 174, kColMuted);
             drawText(fontMed_, "- Abre a visualizacao automaticamente assim que terminar!", boxX + 54, boxY + 210, kColGreen);
         } else {
             drawText(fontTitle_, "Nenhuma camera cadastrada ainda", boxX + 40, boxY + 34, kColWhite);
@@ -1288,7 +1547,7 @@ void UiApp::renderBrowser() {
 
             std::string uriPreview = !cam.mainRtspUrl.empty()
                                          ? intelbras::maskRtspPassword(cam.mainRtspUrl)
-                                         : ("Pressione [A] para informar a senha (" + cam.ip + ")");
+                                         : ("Pressione [A] ou [L3] para informar usuario/senha (" + cam.ip + ")");
             drawText(fontSmall_, truncateWithEllipsis(uriPreview, 66), x + 14, y + 96, {100, 116, 139, 255}, cardW - 28);
         }
 
@@ -1307,8 +1566,8 @@ void UiApp::renderBrowser() {
     drawRect(0, kScreenH - 56, kScreenW, 1, kColBorder);
 
     const char* footer =
-        "[A] Abrir  [Y] Buscar  [X] +Intelbras  [L] +RTSP  [R] Grade 2x2  [-] Config/GitHub  [R3] Atualizar  [ZL] Excluir  [+] Sair";
-    drawText(fontSmall_, footer, 18, kScreenH - 37, kColWhite, kScreenW - 36);
+        "[A] Abrir  [L3] Editar Senha  [Y] Buscar  [X] +Intelbras  [L] +RTSP  [R] Grade 2x2  [-] Config  [R3] Update  [ZL] Excluir  [+] Sair";
+    drawText(fontSmall_, footer, 14, kScreenH - 37, kColWhite, kScreenW - 28);
 
     renderUpdateOverlay();
     renderToast();
@@ -1319,14 +1578,30 @@ void UiApp::renderFullscreen() {
     SDL_RenderClear(renderer_);
 
     SDL_Rect fullRect{0, 0, kScreenW, kScreenH};
-    renderVideoSurface(singleSurface_, fullRect, settings_.stretchToFill);
+    renderVideoSurface(singleSurface_, fullRect, settings_.stretchToFill,
+                       activeCameraHasPtz() ? 1.0f : digitalZoom_,
+                       digitalPanX_, digitalPanY_);
+
+    // Subtle snapshot shutter flash
+    if (nowMs() < snapshotFlashUntilMs_) {
+        drawRect(0, 0, kScreenW, kScreenH, {255, 255, 255, 110});
+    }
+
+    // Auto-Tour countdown progress bar at very top (2px OLED-friendly line)
+    if (tourActive_) {
+        int64_t rem = std::max<int64_t>(0, tourNextSwitchMs_ - nowMs());
+        int64_t total = std::max<int64_t>(1000, settings_.tourIntervalSec * 1000);
+        int barW = static_cast<int>((kScreenW * (total - rem)) / total);
+        drawRect(0, 0, kScreenW, 3, {20, 40, 34, 255});
+        drawRect(0, 0, barW, 3, kColGreen);
+    }
 
     StreamStats st = singleSurface_.player ? singleSurface_.player->getStats() : StreamStats{};
     bool showHud = (nowMs() < hudVisibleUntilMs_) || !st.connected;
 
     if (!st.connected) {
-        int boxW = 660;
-        int boxH = 148;
+        int boxW = 680;
+        int boxH = 154;
         int boxX = (kScreenW - boxW) / 2;
         int boxY = (kScreenH - boxH) / 2;
         drawRect(boxX, boxY, boxW, boxH, kColOverlay);
@@ -1339,10 +1614,12 @@ void UiApp::renderFullscreen() {
         drawText(fontMed_, st.statusText.empty() ? "Conectando..." : st.statusText,
                  boxX + 24, boxY + 56, st.errorText.empty() ? kColCyan : kColAmber, boxW - 48);
         if (!st.errorText.empty()) {
-            drawText(fontSmall_, truncateWithEllipsis(st.errorText, 76), boxX + 24, boxY + 92, kColRed, boxW - 48);
+            drawText(fontSmall_, truncateWithEllipsis(st.errorText, 78), boxX + 24, boxY + 92, kColRed, boxW - 48);
+            drawText(fontSmall_, "Dica: Volte com [B] e clique [L3] para editar a senha ou [Y] para TCP/UDP",
+                     boxX + 24, boxY + 118, kColMuted, boxW - 48);
         } else {
             drawText(fontSmall_, "Dica: Pressione [Y] para alternar TCP/UDP ou [X] para Sub-Stream",
-                     boxX + 24, boxY + 96, kColMuted, boxW - 48);
+                     boxX + 24, boxY + 100, kColMuted, boxW - 48);
         }
     }
 
@@ -1351,35 +1628,37 @@ void UiApp::renderFullscreen() {
     if (showHud && activeCamIndex_ >= 0 && activeCamIndex_ < static_cast<int>(cameras_.size())) {
         const auto& cam = cameras_[activeCamIndex_];
 
-        drawRect(0, 0, kScreenW, 60, kColHudBg);
+        drawRect(0, 3, kScreenW, 57, kColHudBg);
 
         bool pulse = ((nowMs() / 600) % 2) == 0;
         SDL_Color dotCol = st.connected ? (pulse ? kColRed : SDL_Color{150, 30, 30, 255}) : kColAmber;
-        drawRect(22, 22, 14, 14, dotCol);
+        drawRect(22, 23, 14, 14, dotCol);
 
         std::string title = cam.name + "  (" + std::to_string(activeCamIndex_ + 1) + "/" +
                             std::to_string(cameras_.size()) + ")";
-        drawText(fontMed_, truncateWithEllipsis(title, 40), 46, 17, kColWhite, 540);
+        if (tourActive_) title += "  [PATRULHA]";
+        drawText(fontMed_, truncateWithEllipsis(title, 42), 46, 18, kColWhite, 550);
 
-        char tel[192];
-        std::snprintf(tel, sizeof(tel), "%s | %dx%d | %.1f fps | %.0f kbps | %s | %s | %s",
+        char tel[220];
+        std::snprintf(tel, sizeof(tel), "%s | %dx%d | %.1f fps | %.0f kbps | %s | %s | %s | %s",
                       st.codecName.empty() ? "---" : st.codecName.c_str(),
                       st.width, st.height,
                       st.fps, st.kbps,
                       activeSubStream_ ? "EXTRA" : "MAIN",
                       settings_.transport == RtspTransport::TCP ? "TCP" : "UDP",
-                      st.usingHwAccel ? "NVDEC" : "SW");
+                      st.usingHwAccel ? "NVDEC" : "SW",
+                      clockStr_.c_str());
         int tw = measureTextWidth(fontSmall_, tel);
-        drawText(fontSmall_, tel, std::max(600, kScreenW - tw - 22), 20, kColCyan);
+        drawText(fontSmall_, tel, std::max(580, kScreenW - tw - 20), 21, kColCyan);
 
         drawRect(0, kScreenH - 48, kScreenW, 48, kColHudBg);
         std::string hints;
         if (activeCameraHasPtz()) {
-            hints = "[Analogico] Girar PTZ   [ZL+Analog.] Zoom   [R3] Centro   [L/R] Cam   [X] HD/Sub   [Y] TCP/UDP   [B] Lista";
+            hints = "[Analogico] PTZ  [ZL+Anlg] Zoom  [L3] Presets  [R3] Home  [-] Foto  [+] Patrulha  [X] HD/Sub  [Y] TCP/UDP  [B] Lista";
         } else {
-            hints = "[L/R] Trocar Cam   [X] Main/Extra   [Y] TCP/UDP   [ZR] NVDEC/SW   [ZL] Tela   [B] Lista";
+            hints = "[ZL+Anlg] Zoom Digital  [R3] Reset  [-] Foto  [+] Patrulha  [L/R] Cam  [X] HD/Sub  [Y] TCP/UDP  [ZR] NVDEC  [B] Lista";
         }
-        drawText(fontSmall_, hints, 22, kScreenH - 33, kColWhite, kScreenW - 44);
+        drawText(fontSmall_, hints, 16, kScreenH - 33, kColWhite, kScreenW - 32);
     }
 
     renderUpdateOverlay();
@@ -1401,6 +1680,12 @@ void UiApp::renderQuadGrid() {
     std::string header = "FNS DVR  -  Grade 2x2  -  Pagina " + std::to_string(quadPage_ + 1) + "/" + std::to_string(totalPages) +
                          "  (" + ((settings_.preferSubStreamInGrid || isAppletMode_) ? "Sub-Stream Leve" : "Stream Principal") + ")";
     drawText(fontMed_, header, 20, 9, kColWhite);
+
+    char rightInfo[48];
+    std::snprintf(rightInfo, sizeof(rightInfo), "%u%%%s  |  %s",
+                  batteryPct_, batteryCharging_ ? "+" : "", clockStr_.c_str());
+    int rw = measureTextWidth(fontSmall_, rightInfo);
+    drawText(fontSmall_, rightInfo, kScreenW - rw - 20, 12, kColMuted);
 
     for (int i = 0; i < 4; ++i) {
         int col = i % 2;
@@ -1483,6 +1768,8 @@ void UiApp::handleBrowserInput(u64 kDown, bool tapped, int tapX, int tapY) {
 
     if (kDown & HidNpadButton_A) {
         if (count > 0) openFullscreen(selectedIndex_);
+    } else if (kDown & HidNpadButton_StickL) {
+        if (count > 0) editCameraCredentialsWizard(selectedIndex_, false);
     } else if (kDown & HidNpadButton_Y) {
         startOnvifScan(false);
     } else if (kDown & HidNpadButton_X) {
@@ -1510,7 +1797,7 @@ void UiApp::handleBrowserInput(u64 kDown, bool tapped, int tapX, int tapY) {
     if (tapped && count > 0) {
         int contentTop = 78;
         if (latestRelease_.ok && latestRelease_.updateAvailable) contentTop += 50;
-        if (scanning_.load()) contentTop += 58;
+        if (scanning_.load() || authBusy_.load()) contentTop += 58;
         int contentBottom = kScreenH - 64;
         constexpr int cols = 2;
         constexpr int marginX = 24;
@@ -1569,6 +1856,7 @@ void UiApp::handleFullscreenInput(u64 kDown,
         int nextIdx = (activeCamIndex_ + 1) % count;
         selectedIndex_ = nextIdx;
         openFullscreen(nextIdx);
+        if (tourActive_) tourNextSwitchMs_ = nowMs() + settings_.tourIntervalSec * 1000;
         return;
     }
     if (count > 1 && (kDown & (HidNpadButton_L | HidNpadButton_Left))) {
@@ -1579,10 +1867,24 @@ void UiApp::handleFullscreenInput(u64 kDown,
         int prevIdx = (activeCamIndex_ - 1 + count) % count;
         selectedIndex_ = prevIdx;
         openFullscreen(prevIdx);
+        if (tourActive_) tourNextSwitchMs_ = nowMs() + settings_.tourIntervalSec * 1000;
         return;
     }
 
-    if (kDown & HidNpadButton_X) {
+    if (kDown & HidNpadButton_Minus) {
+        captureSnapshot();
+    } else if (kDown & HidNpadButton_Plus) {
+        if (count < 2) {
+            showToast("Cadastre 2+ cameras para usar o Modo Patrulha.", false, 2400);
+        } else {
+            tourActive_ = !tourActive_;
+            tourNextSwitchMs_ = nowMs() + settings_.tourIntervalSec * 1000;
+            showToast(tourActive_
+                          ? ("Modo Patrulha ATIVO (troca a cada " + std::to_string(settings_.tourIntervalSec) + "s)")
+                          : "Modo Patrulha desativado",
+                      false, 2500);
+        }
+    } else if (kDown & HidNpadButton_X) {
         if (activeCamIndex_ >= 0 && activeCamIndex_ < count && !cameras_[activeCamIndex_].subRtspUrl.empty()) {
             activeSubStream_ = !activeSubStream_;
             showToast(activeSubStream_ ? "Alternado para Sub-Stream (Extra/Leve)" : "Alternado para Stream Principal (HD)", false, 2200);
@@ -1609,6 +1911,30 @@ void UiApp::handleFullscreenInput(u64 kDown,
             enqueuePtzCommand(PtzCmdType::Home);
             ptzHudUntilMs_ = nowMs() + 2500;
             showToast("PTZ: Retornando a posicao inicial (Home)", false, 2200);
+        } else if (digitalZoom_ > 1.01f) {
+            digitalZoom_ = 1.0f;
+            digitalPanX_ = 0.5f;
+            digitalPanY_ = 0.5f;
+            showToast("Zoom Digital resetado (1.0x)", false, 1800);
+        }
+    } else if (kDown & HidNpadButton_StickL) {
+        if (activeCameraHasPtz()) {
+            std::string token, pname;
+            {
+                std::lock_guard<std::mutex> lk(ptzMutex_);
+                if (!activePtzPresets_.empty()) {
+                    activePtzPresetIdx_ = (activePtzPresetIdx_ + 1) % static_cast<int>(activePtzPresets_.size());
+                    token = activePtzPresets_[activePtzPresetIdx_].token;
+                    pname = activePtzPresets_[activePtzPresetIdx_].name;
+                }
+            }
+            if (!token.empty()) {
+                enqueuePtzCommand(PtzCmdType::GotoPreset, 0.0f, 0.0f, 0.0f, token);
+                ptzHudUntilMs_ = nowMs() + 2500;
+                showToast("PTZ Preset: " + pname, false, 2200);
+            } else {
+                showToast("Nenhum preset PTZ salvo nesta camera.", false, 2200);
+            }
         }
     } else if (kDown & (HidNpadButton_Up | HidNpadButton_Down)) {
         if (nowMs() < hudVisibleUntilMs_ - 4000) {
@@ -1620,28 +1946,22 @@ void UiApp::handleFullscreenInput(u64 kDown,
         zlUsedForZoom_ = false;
     }
 
+    float lx = static_cast<float>(lStick.x) / 32767.0f;
+    float ly = static_cast<float>(lStick.y) / 32767.0f;
+    float rx = static_cast<float>(rStick.x) / 32767.0f;
+    float ry = static_cast<float>(rStick.y) / 32767.0f;
+
+    float lMag = std::sqrt(lx * lx + ly * ly);
+    float rMag = std::sqrt(rx * rx + ry * ry);
+    float useX = (lMag >= rMag) ? lx : rx;
+    float useY = (lMag >= rMag) ? ly : ry;
+    bool zlHeld = (kHeld & HidNpadButton_ZL) != 0;
+
     if (activeCameraHasPtz()) {
-        float lx = static_cast<float>(lStick.x) / 32767.0f;
-        float ly = static_cast<float>(lStick.y) / 32767.0f;
-        float rx = static_cast<float>(rStick.x) / 32767.0f;
-        float ry = static_cast<float>(rStick.y) / 32767.0f;
-
-        float lMag = std::sqrt(lx * lx + ly * ly);
-        float rMag = std::sqrt(rx * rx + ry * ry);
-
-        float useX = (lMag >= rMag) ? lx : rx;
-        float useY = (lMag >= rMag) ? ly : ry;
-
-        float pan = 0.0f;
-        float tilt = 0.0f;
-        float zoom = 0.0f;
-
-        bool zlHeld = (kHeld & HidNpadButton_ZL) != 0;
+        float pan = 0.0f, tilt = 0.0f, zoom = 0.0f;
         if (zlHeld) {
             zoom = applyDeadzone(useY, 0.25f);
-            if (std::fabs(zoom) > 0.01f) {
-                zlUsedForZoom_ = true;
-            }
+            if (std::fabs(zoom) > 0.01f) zlUsedForZoom_ = true;
         } else {
             pan = applyDeadzone(useX, 0.22f);
             tilt = applyDeadzone(useY, 0.22f);
@@ -1671,13 +1991,23 @@ void UiApp::handleFullscreenInput(u64 kDown,
             ptzLastZoom_ = 0.0f;
             ptzHudUntilMs_ = t + 1200;
         }
+    } else {
+        // Digital Zoom (ZL + Stick Y) & Pan (Stick X/Y when zoomed) for fixed cameras!
+        if (zlHeld && std::fabs(useY) > 0.22f) {
+            digitalZoom_ = std::max(1.0f, std::min(4.0f, digitalZoom_ + useY * 0.045f));
+            zlUsedForZoom_ = true;
+        } else if (digitalZoom_ > 1.02f) {
+            if (std::fabs(useX) > 0.20f) {
+                digitalPanX_ = std::max(0.0f, std::min(1.0f, digitalPanX_ + useX * 0.02f));
+            }
+            if (std::fabs(useY) > 0.20f) {
+                digitalPanY_ = std::max(0.0f, std::min(1.0f, digitalPanY_ - useY * 0.02f));
+            }
+        }
     }
 
-    if ((kDown & HidNpadButton_ZL) && !activeCameraHasPtz()) {
-        settings_.stretchToFill = !settings_.stretchToFill;
-        config_store::save(settings_, cameras_);
-        showToast(settings_.stretchToFill ? "Tela: Preencher (Esticar)" : "Tela: Proporcao Original", false, 2000);
-    } else if (activeCameraHasPtz() && !(kHeld & HidNpadButton_ZL) && (padGetButtonsUp(&pad_) & HidNpadButton_ZL) && !zlUsedForZoom_) {
+    // Short press on ZL (without zooming) toggles Aspect Ratio
+    if (!(kHeld & HidNpadButton_ZL) && (padGetButtonsUp(&pad_) & HidNpadButton_ZL) && !zlUsedForZoom_) {
         settings_.stretchToFill = !settings_.stretchToFill;
         config_store::save(settings_, cameras_);
         showToast(settings_.stretchToFill ? "Tela: Preencher (Esticar)" : "Tela: Proporcao Original", false, 2000);
@@ -1782,17 +2112,17 @@ void UiApp::run() {
             }
         }
 
-        if (mode_ == ViewMode::Browser && (nowMs() - lastIpCheckMs_) > 5000) {
-            updateLocalIp();
+        if ((nowMs() - lastSysCheckMs_) > 5000) {
+            updateSystemStatus();
         }
 
-        // Safely trigger auto-open only after the first SDL/EGL frame has rendered
         if (pendingAutoOpen_ && frameCounter_ >= 3 && !updateDownloading_.load()) {
             pendingAutoOpen_ = false;
             autoOpenReadyCameras();
         }
 
         pollAsyncTasks();
+        stepAutoTour();
 
         switch (mode_) {
             case ViewMode::Browser:

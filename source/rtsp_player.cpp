@@ -244,15 +244,24 @@ void RtspPlayer::workerLoop(std::string url,
                             int maxOutHeight,
                             bool autoReconnect) {
     int attempt = 0;
+    RtspTransport activeTransport = transport;
     sys_utils::logMsg("RTSP", "Iniciando stream: %s (transport=%s, mode=%s)",
                       intelbras::maskRtspPassword(url).c_str(),
-                      transport == RtspTransport::UDP ? "udp" : "tcp",
+                      activeTransport == RtspTransport::UDP ? "udp" : "tcp",
                       decoderMode == DecoderMode::HardwareNVTegra ? "nvtegra" : "sw");
 
     while (!stopRequested_.load()) {
         ++attempt;
+        // Auto-fallback between TCP and UDP after 2 consecutive connection failures
+        if (attempt == 3) {
+            activeTransport = (activeTransport == RtspTransport::TCP) ? RtspTransport::UDP : RtspTransport::TCP;
+            sys_utils::logMsg("RTSP", "Auto-fallback de transporte para %s",
+                              activeTransport == RtspTransport::UDP ? "udp" : "tcp");
+        }
         setStatus(true, false,
-                  attempt == 1 ? "Conectando ao RTSP..." : ("Reconectando (" + std::to_string(attempt) + ")..."),
+                  attempt == 1 ? "Conectando ao RTSP..." :
+                  (attempt == 3 ? (std::string("Tentando auto-fallback RTSP ") + (activeTransport == RtspTransport::UDP ? "UDP" : "TCP") + "...") :
+                                  ("Reconectando (" + std::to_string(attempt) + ")...")),
                   "");
 
         AVFormatContext* fmtCtx = avformat_alloc_context();
@@ -265,7 +274,7 @@ void RtspPlayer::workerLoop(std::string url,
         fmtCtx->interrupt_callback.opaque = this;
 
         AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "rtsp_transport", transport == RtspTransport::UDP ? "udp" : "tcp", 0);
+        av_dict_set(&opts, "rtsp_transport", activeTransport == RtspTransport::UDP ? "udp" : "tcp", 0);
         av_dict_set(&opts, "timeout", "5000000", 0);
         av_dict_set(&opts, "rw_timeout", "5000000", 0);
         av_dict_set(&opts, "max_delay", "500000", 0);

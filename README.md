@@ -1,77 +1,67 @@
-# FNS DVR — Cliente de Câmeras ONVIF / RTSP / PTZ para Nintendo Switch
+<p align="center">
+  <img src="docs/icon-hires.jpg" alt="FNS DVR Icon" width="180" />
+</p>
 
-Homebrew leve em C++17 para Nintendo Switch (otimizada para a tela **Switch OLED**) construída com **devkitPro (`libnx`)**, **FFmpeg (`switch-ffmpeg`)**, **libcurl (`switch-curl`)** e **SDL2 / SDL2_ttf**.
+<h1 align="center">FNS DVR — Cliente ONVIF / RTSP / PTZ para Nintendo Switch</h1>
 
-Permite descobrir automaticamente câmeras IP ONVIF na rede local e exibir feeds RTSP de câmeras ou **DVRs / NVRs Intelbras (MHDX, NVD, Multi HD, VIP, Mibo)** diretamente na tela do console em **Tela Cheia** ou **Grade 2×2**.
+<p align="center">
+  Visualizador leve em C++17 otimizado para a tela <strong>Switch OLED</strong>, construído com <strong>devkitPro (<code>libnx</code>)</strong>, <strong>FFmpeg (<code>switch-ffmpeg</code>)</strong>, <strong>libcurl</strong>, <strong>libjpeg</strong> e <strong>SDL2 / SDL2_ttf</strong>.
+</p>
 
 ---
 
-## Principais Recursos
+## Principais Recursos (v1.2.0)
 
-- **Configuração 100% Automática na Abertura (Zero-Config)**:
-  - Ao abrir pela primeira vez, faz automaticamente:
+- **Configuração 100% Automática (Zero-Config)**:
+  - Ao abrir pela primeira vez, executa automaticamente:
     1. **WS-Discovery ONVIF** (UDP multicast `239.255.255.250:3702` + fallback broadcast).
-    2. **Varredura ativa da sub-rede `/24`** (detecta câmeras que bloqueiam multicast, como Tapo porta `2020`, ICSEE/Yoosee porta `8899` e câmeras/DVRs na porta RTSP `554`).
-    3. **Autenticação automática** (testa sua credencial padrão e combinações de fábrica comuns) + fallback para detecção automática de caminhos RTSP (Intelbras `/cam/realmonitor`, Tapo `/stream1`, Hikvision, Reolink, Yoosee, etc.).
-    4. **Agrupamento automático** de Main + Sub-Stream por canal e abertura direta em **Tela Cheia** (1 câmera) ou **Grade 2×2** (2+ câmeras).
-  - Nas próximas aberturas, já inicia direto exibindo suas câmeras salvas (basta apertar `B` para ir à lista/menu).
-- **Controle de Câmeras Rotativas (PTZ) pelo Analógico**:
-  - Detecta automaticamente câmeras rotativas via ONVIF (`GetServices` + `GetCapabilities` + `PTZConfiguration`).
-  - Movimente com o **Analógico Esquerdo ou Direito** (velocidade proporcional em 360°), segure **`ZL` + Analógico** para **Zoom In/Out** e pressione **`R3` (clique do analógico direito)** para retornar à **posição inicial (Home)**.
-  - Possui worker PTZ dedicado (garante que o comando `Stop` nunca se perca ao soltar o stick), fallback automático de `ContinuousMove` para `RelativeMove` e indicador direcional na tela.
-- **Assistente Dedicado para DVR / NVR Intelbras**:
-  - Gera automaticamente todos os canais (`1` a `32`) no padrão Intelbras:
-    - **Main Stream (HD/Full HD)**: `rtsp://user:pass@IP:554/cam/realmonitor?channel=N&subtype=0`
-    - **Sub-Stream (Extra/Leve)**: `rtsp://user:pass@IP:554/cam/realmonitor?channel=N&subtype=1`
-  - Faz *URL-encoding* automático de caracteres especiais na senha (`@`, `#`, `:`, `!`, `%`, etc.).
+    2. **Varredura ativa da sub-rede `/24`** (detecta câmeras que bloqueiam multicast, incluindo Tapo porta `2020`, ICSEE/Yoosee `8899` e DVRs/câmeras na porta RTSP `554`).
+    3. **Autenticação ONVIF Multi-Estratégia** (WS-Security `PasswordDigest` sem replay de nonce, `HTTP Digest`, `PasswordText`, **Media v10 + Media2 v20** `tr2:` e fallback RTSP Digest direto — compatível com **Intelbras Mibo iM3/iM4/iM5/iM7-S**, **DVRs MHDX/NVD**, Dahua, Hikvision, Tapo, Reolink, XMeye/ICSEE e Yoosee).
+    4. **Auto-nomeação inteligente**, agrupamento de **Main + Sub-Stream** por canal e abertura direta na visualização.
+- **Edição Rápida de Credenciais em Background (`L3`)**:
+  - Pressione **`L3`** (clique no Analógico Esquerdo) em qualquer câmera na lista para editar **Usuário, Senha / Chave de Acesso e Nome** com texto visível (ideal para digitar chaves da etiqueta de câmeras Intelbras Mibo sem erros) e autenticação assíncrona sem travar a tela.
+- **Controle Completo de Câmeras Rotativas (PTZ) + Presets**:
+  - **Analógico Esquerdo ou Direito**: Pan/Tilt 360° proporcional com worker dedicado (nunca perde o comando `Stop` ao soltar o stick) e fallback automático `ContinuousMove` ↔ `RelativeMove`.
+  - **`ZL` (segurar) + Analógico**: Zoom óptico PTZ.
+  - **`L3`**: Cicla entre os **Presets PTZ** salvos na câmera.
+  - **`R3`**: Retorna à posição inicial (**PTZ Home**).
+- **Zoom Digital Suave (1.0× até 4.0×) em Câmeras Fixas**:
+  - Em câmeras sem PTZ físico, segure **`ZL` + Analógico ▲/▼** para ampliar até 4×, mova o **Analógico** para deslizar pela área ampliada e pressione **`R3`** para resetar.
+- **Captura de Foto (Snapshot JPEG)**:
+  - Pressione **`-` (Minus)** durante a visualização em Tela Cheia para salvar uma foto JPEG de alta qualidade direto em `sdmc:/switch/fns-dvr/snapshots/`.
+- **Modo Patrulha / Auto-Tour (`+`)**:
+  - Pressione **`+` (Plus)** em Tela Cheia para alternar automaticamente entre todas as câmeras a cada 10 segundos (com barra de progresso discreta no topo).
+- **Otimizado para Switch OLED**:
+  - Fundo preto puro (`#000000`), **`appletSetMediaPlaybackState(true)`** para manter a tela ligada enquanto monitora câmeras, HUD com **relógio + bateria**, auto-fallback RTSP **TCP ↔ UDP**, decodificação **Software CPU / Hardware NVDEC (`NVTEGRA`)**, e **Grade 2×2** com paginação.
 - **Atualização Automática via GitHub Releases**:
-  - Já vem configurado de fábrica para o repositório `feliphexp/fns-dvr` (e pode ser alterado em **`[-]` Config/GitHub** no Switch ou via `github_repo=` no `cameras.ini`).
-  - Ao abrir o app (ou ao pressionar **`R3`** na lista), o **FNS DVR** consulta `https://api.github.com/repos/<owner>/<repo>/releases/latest`, baixa o novo `fns-dvr.nro` com barra de progresso, valida o cabeçalho `NRO0`, substitui com segurança no cartão SD e reinicia automaticamente na nova versão via `envSetNextLoad`.
-  - Inclui workflow pronto em `.github/workflows/release.yml` para compilar e publicar o `.nro` automaticamente a cada tag `v*` no GitHub.
-- **Estabilidade & Diagnóstico no Switch**:
-  - Todas as threads de vídeo FFmpeg rodam com **2 MB de stack** dedicado (`pthread_attr_setstacksize`) e `thread_count = 1`, eliminando estouro de pilha do `libnx`.
-  - Varredura de rede via `poll()` (sem limite `FD_SETSIZE`), proteção para modo **Applet** vs **Full RAM** e log detalhado salvo em `sdmc:/switch/fns-dvr/fns-dvr.log`.
-- **Player RTSP de Baixa Latência com FFmpeg**:
-  - Buffers de socket BSD ampliados para streaming de vídeo contínuo no Switch.
-  - Renderização direta em textura YUV (`SDL_PIXELFORMAT_IYUV`) acelerada por GPU (zero conversão CPU quando o stream já chega em YUV420P).
-  - Suporte a **Decodificação por Hardware NVDEC (`AV_HWDEVICE_TYPE_NVTEGRA`)** com fallback automático para CPU multi-thread (3 núcleos Cortex-A57).
-  - Alternância instantânea entre **RTSP TCP** (recomendado no Wi-Fi do Switch) e **RTSP UDP**, além de reconexão automática.
-- **Modo Grade 2×2 (Multi-Câmera)**:
-  - Exibe até 4 câmeras simultaneamente usando o Sub-Stream leve (`subtype=1`), com paginação (`L`/`R`) para navegar por DVRs de 8 ou 16 canais.
-- **Controle PTZ ONVIF**:
-  - Em câmeras compatíveis com ONVIF PTZ, mova o **Analógico Direito** durante a visualização em tela cheia para movimentar a câmera (Pan/Tilt).
-- **Interface Otimizada para Switch OLED**:
-  - Fundo preto puro (`#000000`), HUD translúcido com auto-ocultação em 4,5 segundos, suporte à **tela sensível ao toque**, fonte nativa do sistema do Switch (acentuação completa em português) e teclado nativo do Switch (`swkbd`).
+  - Pré-configurado para `feliphexp/fns-dvr` (baixa o novo `fns-dvr.nro` com barra de progresso, valida o cabeçalho `NRO0`, substitui com backup/rollback e reinicia automaticamente).
 
 ---
 
 ## Instalação no Nintendo Switch
 
-1. Copie o arquivo compilado `fns-dvr.nro` para o cartão SD do Switch:
+1. Baixe o `fns-dvr.nro` na aba [Releases](https://github.com/feliphexp/fns-dvr/releases) e copie para o cartão SD:
    ```text
    sdmc:/switch/fns-dvr/fns-dvr.nro
    ```
-2. *(Opcional)* Se preferir pré-configurar suas câmeras pelo PC, copie `cameras.ini.example` para:
-   ```text
-   sdmc:/switch/fns-dvr/cameras.ini
-   ```
-3. Abra o **Homebrew Menu** no Switch (recomendado em modo **Title Override / Full RAM**, segurando `R` ao abrir um jogo, para desempenho máximo na Grade 2×2 e streams 1080p/H.265).
+2. Abra pelo **Homebrew Menu** (recomendado em modo **Full RAM / Title Override**, segurando `R` ao abrir um jogo).
 
 ---
 
 ## Controles (Joy-Con / Pro Controller / Touch)
 
-### Tela Inicial (Lista de Câmeras)
+### Lista de Câmeras
 | Botão / Ação | Função |
 | --- | --- |
 | `D-Pad` / `Analógico Esq.` / `Toque` | Navegar entre câmeras |
-| `A` (ou 2º toque no card) | Abrir câmera em Tela Cheia (ou autenticar ONVIF) |
-| `Y` | **Buscar câmeras ONVIF** na rede local (WS-Discovery) |
-| `X` | **Adicionar DVR Intelbras** (IP, porta, usuário, senha, nº de canais) |
+| `A` (ou 2º toque) | Abrir câmera em Tela Cheia (ou autenticar) |
+| `L3` (clicar Analógico Esq.) | **Editar Usuário / Senha / Nome** e re-autenticar |
+| `Y` | **Auto-configurar** câmeras na rede (ONVIF + Sub-rede `/24`) |
+| `X` | **Adicionar DVR / NVR Intelbras** (4, 8, 16 ou 32 canais) |
 | `L` | Adicionar URL **RTSP manual** |
-| `R` | Abrir **Grade 2×2** (até 4 câmeras simultâneas) |
-| `-` (Minus) | Configurar credenciais ONVIF padrão e **repositório GitHub** |
-| `R3` (clicar Analógico Direito) | **Verificar / Instalar atualização** da GitHub Release |
+| `R` | Abrir **Grade 2×2** |
+| `-` (Minus) | Configurar credenciais padrão e repositório GitHub |
+| `R3` (clicar Analógico Dir.) | **Verificar / Instalar atualização** do GitHub |
 | `ZL` | Remover câmera selecionada |
 | `ZR` | Alternar transporte padrão (`TCP` / `UDP`) |
 | `+` (Plus) | Sair do aplicativo |
@@ -79,53 +69,26 @@ Permite descobrir automaticamente câmeras IP ONVIF na rede local e exibir feeds
 ### Tela Cheia (Ao Vivo)
 | Botão / Ação | Função |
 | --- | --- |
-| `Analógico Esquerdo ou Direito` | **Girar câmera rotativa (PTZ Pan/Tilt)** com velocidade proporcional |
-| `ZL` (segurar) + `Analógico ▲/▼` | **Zoom In / Zoom Out** em câmeras PTZ |
-| `R3` (clicar Analógico Direito) | **PTZ Home** (voltar à posição inicial) |
-| `L` / `R` ou `◀` / `▶` | Trocar para câmera anterior / próxima |
-| `X` | Alternar **Stream Principal (HD)** ↔ **Sub-Stream (Extra/Leve)** |
-| `Y` | Alternar transporte **RTSP TCP** ↔ **UDP** |
-| `ZR` | Alternar decodificador **Software CPU** ↔ **Hardware NVTEGRA (NVDEC)** |
-| `ZL` (toque curto) | Alternar proporção **Original** ↔ **Preencher Tela** |
-| `▲` / `▼` ou `Toque na tela` | Mostrar / ocultar HUD com telemetria (Codec, Resolução, FPS, kbps) |
-| `B` | Voltar para a lista |
-
-### Grade 2×2
-| Botão / Ação | Função |
-| --- | --- |
-| `D-Pad` / `Toque` | Selecionar quadrante |
-| `A` (ou 2º toque) | Ampliar câmera selecionada para Tela Cheia |
-| `L` / `R` | Trocar página (Canais 1–4, 5–8, 9–12...) |
-| `X` | Alternar Sub-Stream ↔ Stream Principal na grade |
-| `Y` | Alternar RTSP TCP ↔ UDP |
+| `Analógico Esq. ou Dir.` | **Girar câmera PTZ** (ou **Pan Digital** se ampliada) |
+| `ZL` (segurar) + `Analógico ▲/▼` | **Zoom óptico PTZ** ou **Zoom Digital (1×–4×)** |
+| `L3` | Ciclar **Presets PTZ** salvos na câmera |
+| `R3` | **PTZ Home** (ou resetar Zoom Digital) |
+| `-` (Minus) | **Capturar Foto (Snapshot JPEG)** no cartão SD |
+| `+` (Plus) | Ligar / desligar **Modo Patrulha (Auto-Tour)** |
+| `L` / `R` ou `◀` / `▶` | Câmera anterior / próxima |
+| `X` | Alternar **Stream Principal (HD)** ↔ **Sub-Stream (Extra)** |
+| `Y` | Alternar **RTSP TCP** ↔ **UDP** |
+| `ZR` | Alternar **Software CPU** ↔ **Hardware NVDEC (`NVTEGRA`)** |
+| `ZL` (toque curto) | Alternar **Proporção Original** ↔ **Preencher Tela** |
+| `▲` / `▼` ou `Toque` | Mostrar / ocultar HUD com telemetria |
 | `B` | Voltar para a lista |
 
 ---
 
 ## Compilação (devkitPro)
 
-### Dependências (via `dkp-pacman`)
 ```bash
-dkp-pacman -S switch-dev switch-ffmpeg switch-curl switch-sdl2 switch-sdl2_ttf switch-mbedtls
+dkp-pacman -S switch-dev switch-ffmpeg switch-curl switch-sdl2 switch-sdl2_ttf switch-mbedtls switch-libjpeg-turbo
+make clean && make -j4
 ```
-
-### Compilar no Windows
-Execute `build.bat` ou abra o terminal MSYS2 do devkitPro na pasta do projeto e rode:
-```bash
-make -j4
-```
-O binário final `fns-dvr.nro` será gerado na raiz da pasta.
-
----
-
-## Estrutura do Projeto
-
-- `Makefile` — Regras de build devkitA64 / `switch_rules` (compatível com diretórios com espaço).
-- `include/types.hpp` — Estruturas de câmeras, perfis ONVIF, configurações e telemetria.
-- `include/onvif_client.hpp` / `source/onvif_client.cpp` — Descoberta WS-Discovery UDP + cliente ONVIF SOAP 1.2 / WS-Security / PTZ via `libcurl` e `mbedtls`.
-- `include/intelbras.hpp` / `source/intelbras.cpp` — Gerador de URLs RTSP Intelbras (`channel` / `subtype`) e URL-encoding seguro de credenciais.
-- `include/rtsp_player.hpp` / `source/rtsp_player.cpp` — Decodificador RTSP multi-thread com `switch-ffmpeg`, suporte a `NVTEGRA` e fallback para software.
-- `include/config_store.hpp` / `source/config_store.cpp` — Persistência em `sdmc:/switch/fns-dvr/cameras.ini`.
-- `include/swkbd_helper.hpp` / `source/swkbd_helper.cpp` — Integração com o teclado virtual nativo do Switch (`swkbd`).
-- `include/ui_app.hpp` / `source/ui_app.cpp` — Interface gráfica SDL2/SDL2_ttf otimizada para Switch OLED (Lista, Tela Cheia, Grade 2×2, HUD e Touch).
-- `source/main.cpp` — Inicialização de rede (`socketInitialize`, `nifm`), fonte do sistema (`pl`), `libcurl` e `FFmpeg`.
+No Windows, basta executar `build.bat`.
