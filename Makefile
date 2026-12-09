@@ -20,7 +20,7 @@ INCLUDES	:=	include
 
 APP_TITLE	:=	FNS DVR
 APP_AUTHOR	:=	FNS
-APP_VERSION	:=	1.2.0
+APP_VERSION	:=	1.3.0
 ICON		:=	icon.jpg
 
 #---------------------------------------------------------------------------------

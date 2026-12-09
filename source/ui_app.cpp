@@ -3,6 +3,7 @@
 #include "intelbras.hpp"
 #include "snapshot.hpp"
 #include "swkbd_helper.hpp"
+#include "ui_theme.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -19,21 +20,17 @@ namespace {
 constexpr int kScreenW = 1280;
 constexpr int kScreenH = 720;
 
-// OLED-friendly high-contrast color palette
-constexpr SDL_Color kColBlack      = {0, 0, 0, 255};
-constexpr SDL_Color kColPanel      = {14, 19, 28, 255};
-constexpr SDL_Color kColCard       = {20, 27, 39, 255};
-constexpr SDL_Color kColCardSel    = {24, 39, 58, 255};
-constexpr SDL_Color kColBorder     = {42, 56, 76, 255};
-constexpr SDL_Color kColCyan       = {0, 212, 255, 255};
-constexpr SDL_Color kColGreen      = {16, 185, 129, 255};
-constexpr SDL_Color kColAmber      = {245, 158, 11, 255};
-constexpr SDL_Color kColIndigo     = {99, 102, 241, 255};
-constexpr SDL_Color kColRed        = {239, 68, 68, 255};
-constexpr SDL_Color kColWhite      = {245, 248, 252, 255};
-constexpr SDL_Color kColMuted      = {148, 163, 184, 255};
-constexpr SDL_Color kColHudBg      = {0, 0, 0, 195};
-constexpr SDL_Color kColOverlay    = {8, 12, 18, 232};
+enum TouchActionId {
+    kActOpen = 1,
+    kActEditCreds = 2,
+    kActScan = 3,
+    kActIntelbras = 4,
+    kActManualRtsp = 5,
+    kActQuadGrid = 6,
+    kActSettings = 7,
+    kActUpdate = 8,
+    kActDelete = 9
+};
 
 int64_t nowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -141,9 +138,9 @@ bool UiApp::init() {
 
     PlFontData stdFont{};
     if (R_SUCCEEDED(plGetSharedFontByType(&stdFont, PlSharedFontType_Standard))) {
-        fontTitle_ = TTF_OpenFontRW(SDL_RWFromConstMem(stdFont.address, static_cast<int>(stdFont.size)), 1, 26);
-        fontMed_   = TTF_OpenFontRW(SDL_RWFromConstMem(stdFont.address, static_cast<int>(stdFont.size)), 1, 19);
-        fontSmall_ = TTF_OpenFontRW(SDL_RWFromConstMem(stdFont.address, static_cast<int>(stdFont.size)), 1, 15);
+        fontTitle_ = TTF_OpenFontRW(SDL_RWFromConstMem(stdFont.address, static_cast<int>(stdFont.size)), 1, 25);
+        fontMed_   = TTF_OpenFontRW(SDL_RWFromConstMem(stdFont.address, static_cast<int>(stdFont.size)), 1, 18);
+        fontSmall_ = TTF_OpenFontRW(SDL_RWFromConstMem(stdFont.address, static_cast<int>(stdFont.size)), 1, 14);
     }
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
@@ -323,7 +320,7 @@ void UiApp::drawOutline(int x, int y, int w, int h, SDL_Color c, int thickness) 
 void UiApp::drawText(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, int maxWidth) {
     if (!font || text.empty()) return;
 
-    if (textCache_.size() > 240) {
+    if (textCache_.size() > 260) {
         clearTextCache();
     }
 
@@ -370,7 +367,6 @@ void UiApp::showToast(const std::string& msg, bool isError, int durationMs) {
 }
 
 void UiApp::updateSystemStatus() {
-    // Local Wi-Fi IP
     u32 ip = 0;
     Result rc = nifmGetCurrentIpAddress(&ip);
     if (R_SUCCEEDED(rc) && ip != 0) {
@@ -381,11 +377,10 @@ void UiApp::updateSystemStatus() {
         localIpStr_ = std::string(buf);
         wifiConnected_ = true;
     } else {
-        localIpStr_ = "Sem Wi-Fi";
+        localIpStr_ = "Offline";
         wifiConnected_ = false;
     }
 
-    // Battery & Charger state
     u32 pct = 100;
     if (R_SUCCEEDED(psmGetBatteryChargePercentage(&pct))) {
         batteryPct_ = pct;
@@ -395,7 +390,6 @@ void UiApp::updateSystemStatus() {
         batteryCharging_ = (ct != PsmChargerType_Unconnected);
     }
 
-    // Local Clock HH:MM
     std::time_t now = std::time(nullptr);
     std::tm t{};
     localtime_r(&now, &t);
@@ -474,86 +468,104 @@ void UiApp::renderVideoSurface(VideoSurface& surf,
 }
 
 void UiApp::renderPtzIndicator() {
+    using namespace ui_theme;
+
     if (!activeCameraHasPtz()) {
-        // Digital zoom indicator for fixed cameras
         if (digitalZoom_ > 1.02f) {
-            const int boxW = 148;
-            const int boxH = 54;
+            const int boxW = 152;
+            const int boxH = 58;
             const int x = kScreenW - boxW - 22;
-            const int y = kScreenH - boxH - 64;
-            drawRect(x, y, boxW, boxH, kColOverlay);
-            drawOutline(x, y, boxW, boxH, kColCyan, 2);
+            const int y = kScreenH - boxH - 76;
+            fillRoundedRect(renderer_, x, y, boxW, boxH, 14, kSurfaceGlass);
+            drawRoundedOutline(renderer_, x, y, boxW, boxH, 14, kAccentCyan, 2);
             char zbuf[32];
             std::snprintf(zbuf, sizeof(zbuf), "ZOOM %.1fx", digitalZoom_);
-            drawText(fontMed_, zbuf, x + 20, y + 8, kColCyan);
-            drawText(fontSmall_, "[R3] Resetar", x + 22, y + 32, kColMuted);
+            drawText(fontMed_, zbuf, x + 22, y + 8, kAccentCyan);
+            drawText(fontSmall_, "[R3] Resetar", x + 28, y + 34, kTextSecondary);
         }
         return;
     }
 
     if (!ptzMoving_ && nowMs() > ptzHudUntilMs_) return;
 
-    const int boxW = 156;
-    const int boxH = 122;
+    // Tactical Circular PTZ Compass Radar in bottom-right corner
+    const int boxW = 160;
+    const int boxH = 148;
     const int x = kScreenW - boxW - 22;
-    const int y = kScreenH - boxH - 64;
+    const int y = kScreenH - boxH - 76;
+    const int cx = x + boxW / 2;
+    const int cy = y + 74;
+    const int rad = 42;
 
-    drawRect(x, y, boxW, boxH, kColOverlay);
-    drawOutline(x, y, boxW, boxH, ptzMoving_ ? kColCyan : kColBorder, 2);
+    fillRoundedRect(renderer_, x, y, boxW, boxH, 18, kSurfaceGlass);
+    drawRoundedOutline(renderer_, x, y, boxW, boxH, 18, ptzMoving_ ? kAccentCyan : kBorderGlass, ptzMoving_ ? 2 : 1);
 
-    drawText(fontSmall_, "PTZ ANALOGICO", x + 20, y + 8, kColCyan);
+    drawText(fontSmall_, "CONTROLE PTZ", x + 31, y + 8, kAccentCyan);
 
-    SDL_Color colUp    = (ptzLastTilt_ > 0.15f)  ? kColCyan : kColMuted;
-    SDL_Color colDown  = (ptzLastTilt_ < -0.15f) ? kColCyan : kColMuted;
-    SDL_Color colLeft  = (ptzLastPan_ < -0.15f)  ? kColCyan : kColMuted;
-    SDL_Color colRight = (ptzLastPan_ > 0.15f)   ? kColCyan : kColMuted;
+    // Radar dial rings + crosshairs
+    fillCircle(renderer_, cx, cy, rad, {8, 14, 24, 220});
+    drawCircleOutline(renderer_, cx, cy, rad, ptzMoving_ ? kAccentCyan : kBorderSubtle, 2);
+    drawCircleOutline(renderer_, cx, cy, rad / 2, {42, 62, 88, 120}, 1);
 
-    drawText(fontMed_, "^", x + 72, y + 28, colUp);
-    drawText(fontMed_, "v", x + 72, y + 66, colDown);
-    drawText(fontMed_, "<", x + 40, y + 47, colLeft);
-    drawText(fontMed_, ">", x + 102, y + 47, colRight);
-    drawRect(x + 71, y + 54, 14, 14, ptzMoving_ ? kColGreen : kColBorder);
+    SDL_SetRenderDrawColor(renderer_, 52, 74, 104, 140);
+    SDL_RenderDrawLine(renderer_, cx - rad + 4, cy, cx + rad - 4, cy);
+    SDL_RenderDrawLine(renderer_, cx, cy - rad + 4, cx, cy + rad - 4);
+
+    // Real-time analog stick vector dot!
+    int dotX = cx + static_cast<int>(ptzLastPan_ * (rad - 10));
+    int dotY = cy - static_cast<int>(ptzLastTilt_ * (rad - 10));
+    if (ptzMoving_) {
+        SDL_SetRenderDrawColor(renderer_, kAccentCyan.r, kAccentCyan.g, kAccentCyan.b, 200);
+        SDL_RenderDrawLine(renderer_, cx, cy, dotX, dotY);
+        fillCircle(renderer_, dotX, dotY, 10, {0, 212, 255, 85});
+        fillCircle(renderer_, dotX, dotY, 6, kAccentCyan);
+    } else {
+        fillCircle(renderer_, cx, cy, 5, kAccentEmerald);
+    }
 
     if (ptzLastZoom_ > 0.1f) {
-        drawText(fontSmall_, "ZOOM +", x + 50, y + 94, kColGreen);
+        drawText(fontSmall_, "ZOOM IN (+)", x + 40, y + 122, kAccentEmerald);
     } else if (ptzLastZoom_ < -0.1f) {
-        drawText(fontSmall_, "ZOOM -", x + 50, y + 94, kColAmber);
+        drawText(fontSmall_, "ZOOM OUT (-)", x + 36, y + 122, kAccentAmber);
     } else {
-        drawText(fontSmall_, "[R3] Home  [L3] Preset", x + 8, y + 94, kColMuted, boxW - 16);
+        drawText(fontSmall_, "[R3] Home  [L3] Preset", x + 12, y + 122, kTextSecondary, boxW - 24);
     }
 }
 
 void UiApp::renderUpdateOverlay() {
     if (!updateDownloading_.load()) return;
+    using namespace ui_theme;
 
     const int boxW = 680;
-    const int boxH = 160;
+    const int boxH = 176;
     const int x = (kScreenW - boxW) / 2;
     const int y = (kScreenH - boxH) / 2;
 
-    drawRect(0, 0, kScreenW, kScreenH, {0, 0, 0, 170});
-    drawRect(x, y, boxW, boxH, kColOverlay);
-    drawOutline(x, y, boxW, boxH, kColCyan, 2);
+    drawRect(0, 0, kScreenW, kScreenH, {0, 0, 0, 185});
+    drawElevatedCard(renderer_, x, y, boxW, boxH, 18, true, kAccentCyan);
 
-    drawText(fontTitle_, "Atualizando FNS DVR via GitHub", x + 28, y + 20, kColCyan);
+    drawLensEmblem(renderer_, x + 46, y + 52, 22, kAccentCyan, true, false);
+    drawText(fontTitle_, "Atualizando FNS DVR via GitHub", x + 82, y + 26, kTextPrimary);
 
     std::string status;
     {
         std::lock_guard<std::mutex> lk(updateMutex_);
         status = updateStatusText_;
     }
-    drawText(fontMed_, status, x + 28, y + 64, kColWhite, boxW - 56);
+    drawText(fontMed_, status, x + 82, y + 62, kAccentCyan, boxW - 104);
 
     int pct = std::max(0, std::min(100, updateProgressPct_.load()));
-    int barX = x + 28;
-    int barY = y + 106;
-    int barW = boxW - 56;
-    int barH = 22;
-    drawRect(barX, barY, barW, barH, kColCard);
-    drawOutline(barX, barY, barW, barH, kColBorder, 1);
+    int barX = x + 32;
+    int barY = y + 114;
+    int barW = boxW - 64;
+    int barH = 24;
+    fillRoundedRect(renderer_, barX, barY, barW, barH, 12, kSurfacePill);
+    drawRoundedOutline(renderer_, barX, barY, barW, barH, 12, kBorderSubtle, 1);
     if (pct > 0) {
-        drawRect(barX + 2, barY + 2, (barW - 4) * pct / 100, barH - 4, kColGreen);
+        int fw = std::max(16, (barW - 4) * pct / 100);
+        fillGradientH(renderer_, barX + 2, barY + 2, fw, barH - 4, kAccentCyan, kAccentEmerald);
     }
+    drawText(fontSmall_, "Validacao NRO0 automatica — nao desligue o console.", x + 32, y + 146, kTextDim);
 }
 
 void UiApp::stopAllStreams() {
@@ -758,7 +770,7 @@ void UiApp::startOnvifScan(bool autoOpenWhenDone) {
     bool started = scanThread_.start(512 * 1024, [this, defUser, defPass, myIp]() {
         auto devices = onvif::discoverDevices(2200, &scanCancel_);
 
-        if (!scanCancel_.load() && !myIp.empty() && myIp != "Sem Wi-Fi") {
+        if (!scanCancel_.load() && !myIp.empty() && myIp != "Offline") {
             auto extra = onvif::discoverSubnetDevices(
                 myIp, devices, &scanCancel_,
                 [this](const std::string& msg) {
@@ -857,7 +869,6 @@ void UiApp::startAuthResolveAsync(int camIndex,
         bool ok = false;
         std::string msg;
 
-        // If the camera has an IP or ONVIF XAddr, run full multi-strategy ONVIF + RTSP Digest resolver
         if (!camCopy.xaddr.empty() || !camCopy.ip.empty()) {
             onvif::DiscoveredDevice dev;
             dev.ip = camCopy.ip;
@@ -878,7 +889,6 @@ void UiApp::startAuthResolveAsync(int camIndex,
                 msg = "Autenticado com sucesso! (" + std::to_string(built.size()) +
                       (built.size() > 1 ? " canais)" : " camera)");
             } else if (!camCopy.mainRtspUrl.empty()) {
-                // Fallback: update credentials directly in existing RTSP URLs
                 CameraEntry updated = camCopy;
                 if (!customName.empty()) updated.name = customName;
                 updated.username = user;
@@ -896,7 +906,6 @@ void UiApp::startAuthResolveAsync(int camIndex,
                           : res.errorMessage;
             }
         } else {
-            // Manual RTSP URL without IP field
             CameraEntry updated = camCopy;
             if (!customName.empty()) updated.name = customName;
             updated.username = user;
@@ -1041,7 +1050,7 @@ void UiApp::pollAsyncTasks() {
         }
     }
 
-    // 1. Poll ONVIF/Subnet scan results
+    // 1. ONVIF/Subnet scan results
     {
         bool hasResults = false;
         std::vector<CameraEntry> results;
@@ -1069,7 +1078,6 @@ void UiApp::pollAsyncTasks() {
                     return c.id == entry.id || (!entry.ip.empty() && c.ip == entry.ip && c.channel == entry.channel);
                 });
                 if (it != cameras_.end()) {
-                    // Don't overwrite a previously resolved camera with an unresolved entry!
                     if (it->onvifResolved && !entry.onvifResolved) continue;
                     *it = entry;
                 } else {
@@ -1089,7 +1097,7 @@ void UiApp::pollAsyncTasks() {
         }
     }
 
-    // 2. Poll Async Single-Camera Auth result
+    // 2. Async Single-Camera Auth result
     {
         bool authDone = false;
         bool ok = false;
@@ -1137,7 +1145,7 @@ void UiApp::pollAsyncTasks() {
         }
     }
 
-    // 3. Poll GitHub Release check result
+    // 3. GitHub Release check result
     {
         bool checkDone = false;
         github_updater::ReleaseInfo rel;
@@ -1169,7 +1177,7 @@ void UiApp::pollAsyncTasks() {
         }
     }
 
-    // 4. Poll GitHub Update install result
+    // 4. GitHub Update install result
     {
         bool installDone = false;
         bool success = false;
@@ -1362,69 +1370,101 @@ void UiApp::deleteSelectedCamera() {
 }
 
 void UiApp::renderBrowser() {
-    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
-    SDL_RenderClear(renderer_);
+    using namespace ui_theme;
 
-    // Top Header Bar
-    drawRect(0, 0, kScreenW, 64, kColPanel);
-    drawRect(0, 63, kScreenW, 1, kColBorder);
+    auto drawTextCb = [this](TTF_Font* f, const std::string& s, int x, int y, SDL_Color c, int mw) {
+        drawText(f, s, x, y, c, mw);
+    };
+    auto measureCb = [this](TTF_Font* f, const std::string& s) {
+        return measureTextWidth(f, s);
+    };
 
-    drawRect(22, 16, 6, 32, kColCyan);
-    drawText(fontTitle_, "FNS DVR", 38, 15, kColWhite);
-    drawText(fontSmall_, "v" APP_VERSION "  |  ONVIF / RTSP / PTZ", 168, 24, kColMuted);
+    browserTouchActions_.clear();
 
-    // Applet / Full RAM pill
-    SDL_Color memCol = isAppletMode_ ? kColAmber : kColGreen;
-    drawRect(568, 16, 108, 32, kColCard);
-    drawOutline(568, 16, 108, 32, memCol, 1);
-    drawText(fontSmall_, isAppletMode_ ? "APPLET" : "FULL RAM", 582, 22, memCol);
+    // Obsidian Tactical OLED Gradient Backdrop
+    fillGradientV(renderer_, 0, 0, kScreenW, kScreenH, kBgTop, kBgBottom);
 
-    // Wi-Fi IP pill
-    std::string ipBadge = wifiConnected_ ? ("Wi-Fi: " + localIpStr_) : "Sem Wi-Fi";
-    SDL_Color ipCol = wifiConnected_ ? kColGreen : kColRed;
-    drawRect(686, 16, 194, 32, kColCard);
-    drawOutline(686, 16, 194, 32, ipCol, 1);
-    drawText(fontSmall_, ipBadge, 698, 22, ipCol, 174);
+    // Subtle top ambient sheen
+    drawRect(0, 0, kScreenW, 68, kSurfaceBar);
+    fillGradientH(renderer_, 0, 67, kScreenW, 2, kAccentCyan, kAccentEmerald);
 
-    // Transport | Decoder pill
-    std::string modeBadge = std::string(settings_.transport == RtspTransport::TCP ? "TCP" : "UDP") +
-                            " | " +
-                            (settings_.decoderMode == DecoderMode::HardwareNVTegra ? "NVDEC" : "SW");
-    drawRect(890, 16, 114, 32, kColCard);
-    drawOutline(890, 16, 114, 32, kColBorder, 1);
-    drawText(fontSmall_, modeBadge, 904, 22, kColCyan);
+    // Brand Lens Emblem + Title + Version Pill
+    drawLensEmblem(renderer_, 42, 34, 18, kAccentCyan, true, false);
+    drawText(fontTitle_, "FNS DVR", 72, 18, kTextPrimary);
+    drawPillTag(renderer_, fontSmall_, drawTextCb, measureCb,
+                192, 23, "v" APP_VERSION, {14, 34, 48, 255}, kAccentCyan, kAccentCyan);
 
-    // Battery & Clock pill
-    char sysBuf[48];
-    std::snprintf(sysBuf, sizeof(sysBuf), "%u%%%s  %s",
-                  batteryPct_, batteryCharging_ ? "+" : "", clockStr_.c_str());
-    SDL_Color batCol = (batteryPct_ <= 20 && !batteryCharging_) ? kColRed :
-                       (batteryCharging_ ? kColGreen : kColWhite);
-    drawRect(1014, 16, 134, 32, kColCard);
-    drawOutline(1014, 16, 134, 32, kColBorder, 1);
-    drawText(fontSmall_, sysBuf, 1026, 22, batCol);
+    // Right-side status cluster (clean rounded pills with graphic icons)
+    int rx = kScreenW - 20;
 
-    // Camera count pill
-    std::string countBadge = std::to_string(cameras_.size()) + " cams";
-    drawRect(1158, 16, 100, 32, kColCard);
-    drawOutline(1158, 16, 100, 32, kColBorder, 1);
-    drawText(fontSmall_, countBadge, 1174, 22, kColWhite);
-
-    int contentTop = 78;
-
-    // Update available banner
-    if (latestRelease_.ok && latestRelease_.updateAvailable && !updateDownloading_.load()) {
-        drawRect(24, contentTop, kScreenW - 48, 40, {16, 48, 36, 255});
-        drawOutline(24, contentTop, kScreenW - 48, 40, kColGreen, 2);
-        std::string updBanner = "Atualizacao disponivel no GitHub: " + latestRelease_.latestVersion +
-                                "  —  Pressione [R3] para baixar e instalar automaticamente!";
-        drawText(fontMed_, updBanner, 42, contentTop + 8, kColGreen, kScreenW - 96);
-        contentTop += 50;
+    // 1. Battery + Clock pill
+    {
+        char batTxt[32];
+        std::snprintf(batTxt, sizeof(batTxt), "%u%%  %s", batteryPct_, clockStr_.c_str());
+        int tw = measureTextWidth(fontSmall_, batTxt);
+        int pw = tw + 50;
+        rx -= pw;
+        fillRoundedRect(renderer_, rx, 17, pw, 34, 17, kSurfacePill);
+        drawRoundedOutline(renderer_, rx, 17, pw, 34, 17, kBorderSubtle, 1);
+        drawBatteryIcon(renderer_, rx + 12, 26, static_cast<int>(batteryPct_), batteryCharging_);
+        drawText(fontSmall_, batTxt, rx + 42, 25, kTextPrimary);
+        rx -= 10;
     }
 
+    // 2. Transport | Decoder pill
+    {
+        std::string modeStr = std::string(settings_.transport == RtspTransport::TCP ? "TCP" : "UDP") +
+                              " • " +
+                              (settings_.decoderMode == DecoderMode::HardwareNVTegra ? "NVDEC" : "SW");
+        int pw = measureTextWidth(fontSmall_, modeStr) + 24;
+        rx -= pw;
+        fillRoundedRect(renderer_, rx, 17, pw, 34, 17, kSurfacePill);
+        drawRoundedOutline(renderer_, rx, 17, pw, 34, 17, kBorderSubtle, 1);
+        drawText(fontSmall_, modeStr, rx + 12, 25, kAccentCyan);
+        rx -= 10;
+    }
+
+    // 3. Wi-Fi + IP pill
+    {
+        int pw = measureTextWidth(fontSmall_, localIpStr_) + 46;
+        rx -= pw;
+        fillRoundedRect(renderer_, rx, 17, pw, 34, 17, kSurfacePill);
+        drawRoundedOutline(renderer_, rx, 17, pw, 34, 17, wifiConnected_ ? SDL_Color{22, 92, 68, 255} : kAccentRed, 1);
+        drawWifiIcon(renderer_, rx + 12, 26, wifiConnected_);
+        drawText(fontSmall_, localIpStr_, rx + 36, 25, wifiConnected_ ? kAccentEmerald : kAccentRed);
+        rx -= 10;
+    }
+
+    // 4. Memory Mode pill (FULL RAM / APPLET)
+    {
+        std::string mTxt = isAppletMode_ ? "APPLET" : "FULL RAM";
+        SDL_Color mCol = isAppletMode_ ? kAccentAmber : kAccentEmerald;
+        int pw = measureTextWidth(fontSmall_, mTxt) + 22;
+        rx -= pw;
+        fillRoundedRect(renderer_, rx, 17, pw, 34, 17, kSurfacePill);
+        drawRoundedOutline(renderer_, rx, 17, pw, 34, 17, mCol, 1);
+        drawText(fontSmall_, mTxt, rx + 11, 25, mCol);
+    }
+
+    int contentTop = 84;
+
+    // GitHub Update Banner
+    if (latestRelease_.ok && latestRelease_.updateAvailable && !updateDownloading_.load()) {
+        fillRoundedRect(renderer_, 26, contentTop, kScreenW - 52, 42, 12, {10, 44, 34, 255});
+        drawRoundedOutline(renderer_, 26, contentTop, kScreenW - 52, 42, 12, kAccentEmerald, 1);
+        std::string updBanner = "Nova versao disponivel no GitHub: " + latestRelease_.latestVersion +
+                                "  —  Pressione [R3] ou toque aqui para atualizar automaticamente!";
+        drawText(fontMed_, updBanner, 46, contentTop + 10, kAccentEmerald, kScreenW - 92);
+        browserTouchActions_.push_back({SDL_Rect{26, contentTop, kScreenW - 52, 42}, kActUpdate});
+        contentTop += 52;
+    }
+
+    // Animated Radar Banner during ONVIF scan / single-camera auth
     if (scanning_.load() || authBusy_.load()) {
-        drawRect(24, contentTop, kScreenW - 48, 46, {10, 35, 48, 255});
-        drawOutline(24, contentTop, kScreenW - 48, 46, kColCyan, 2);
+        fillRoundedRect(renderer_, 26, contentTop, kScreenW - 52, 52, 14, {10, 32, 48, 255});
+        drawRoundedOutline(renderer_, 26, contentTop, kScreenW - 52, 52, 14, kAccentCyan, 1);
+        drawRadarSpinner(renderer_, 56, contentTop + 26, 17, nowMs(), kAccentCyan);
+
         std::string progress;
         if (authBusy_.load()) {
             std::lock_guard<std::mutex> lk(authMutex_);
@@ -1433,51 +1473,71 @@ void UiApp::renderBrowser() {
             std::lock_guard<std::mutex> lk(scanMutex_);
             progress = scanProgressText_;
         }
-        int dots = static_cast<int>((nowMs() / 300) % 4);
-        std::string anim(dots, '.');
-        std::string label = authBusy_.load() ? "AUTENTICANDO" : "AUTO-CONFIGURANDO";
-        drawText(fontMed_, label + anim + "  " + progress, 42, contentTop + 11, kColCyan, kScreenW - 96);
-        contentTop += 58;
+        std::string title = authBusy_.load() ? "AUTENTICANDO CAMERA" : "AUTO-CONFIGURACAO ATIVA";
+        drawText(fontSmall_, title, 86, contentTop + 7, kAccentCyan);
+        drawText(fontMed_, progress, 86, contentTop + 24, kTextPrimary, kScreenW - 130);
+        contentTop += 64;
     }
 
-    int contentBottom = kScreenH - 64;
+    const int contentBottom = kScreenH - 68;
 
     if (cameras_.empty()) {
-        int boxW = 840;
-        int boxH = 310;
+        // Studio-grade Empty / Onboarding Dashboard Card
+        int boxW = 900;
+        int boxH = 340;
         int boxX = (kScreenW - boxW) / 2;
         int boxY = contentTop + (contentBottom - contentTop - boxH) / 2;
 
-        drawRect(boxX, boxY, boxW, boxH, kColPanel);
-        drawOutline(boxX, boxY, boxW, boxH, scanning_.load() ? kColCyan : kColBorder, 2);
+        drawElevatedCard(renderer_, boxX, boxY, boxW, boxH, 20, scanning_.load(), kAccentCyan);
 
+        // Left visual centerpiece
         if (scanning_.load()) {
-            drawText(fontTitle_, "Procurando e configurando suas cameras...", boxX + 40, boxY + 38, kColCyan);
-            drawText(fontMed_, "Aguarde alguns segundos. O FNS DVR detecta automaticamente:", boxX + 40, boxY + 90, kColWhite);
-            drawText(fontMed_, "- Cameras ONVIF (v1/v2) e rotativas PTZ (controle no analogico)", boxX + 54, boxY + 138, kColMuted);
-            drawText(fontMed_, "- DVRs / NVRs Intelbras (MHDX, NVD, Mibo) e streams RTSP", boxX + 54, boxY + 174, kColMuted);
-            drawText(fontMed_, "- Abre a visualizacao automaticamente assim que terminar!", boxX + 54, boxY + 210, kColGreen);
+            drawRadarSpinner(renderer_, boxX + 125, boxY + 170, 68, nowMs(), kAccentCyan);
         } else {
-            drawText(fontTitle_, "Nenhuma camera cadastrada ainda", boxX + 40, boxY + 34, kColWhite);
-            drawText(fontMed_, "Escolha uma opcao ou refaca a busca automatica:", boxX + 40, boxY + 82, kColMuted);
+            drawLensEmblem(renderer_, boxX + 125, boxY + 170, 62, kAccentCyan, true, true);
+        }
 
-            drawRect(boxX + 40, boxY + 126, boxW - 80, 44, kColCard);
-            drawText(fontMed_, "[Y]  Auto-configurar cameras na rede local (ONVIF + Sub-rede)", boxX + 58, boxY + 136, kColCyan);
+        int tx = boxX + 235;
+        if (scanning_.load()) {
+            drawText(fontTitle_, "Descobrindo suas cameras...", tx, boxY + 48, kAccentCyan);
+            drawText(fontMed_, "Aguarde enquanto o FNS DVR configura tudo sozinho:", tx, boxY + 94, kTextPrimary);
+            drawText(fontMed_, "• Cameras ONVIF v1/v2 e rotativas PTZ (controle analogico)", tx, boxY + 140, kTextSecondary);
+            drawText(fontMed_, "• DVRs / NVRs Intelbras (MHDX, NVD, Mibo) na sub-rede", tx, boxY + 174, kTextSecondary);
+            drawText(fontMed_, "• Abertura direta da visualizacao assim que finalizar", tx, boxY + 208, kAccentEmerald);
+        } else {
+            drawText(fontTitle_, "Bem-vindo ao FNS DVR", tx, boxY + 38, kTextPrimary);
+            drawText(fontMed_, "Toque ou pressione um botao para conectar suas cameras:", tx, boxY + 78, kTextSecondary);
 
-            drawRect(boxX + 40, boxY + 180, boxW - 80, 44, kColCard);
-            drawText(fontMed_, "[X]  Adicionar DVR / NVR Intelbras (MHDX, NVD, Multi HD)", boxX + 58, boxY + 190, kColAmber);
-
-            drawRect(boxX + 40, boxY + 234, boxW - 80, 44, kColCard);
-            drawText(fontMed_, "[L]  URL RTSP manual   |   [-] Credenciais & GitHub Update", boxX + 58, boxY + 244, kColGreen);
+            struct QuickRow { const char* btn; const char* txt; SDL_Color col; int act; };
+            const QuickRow rows[3] = {
+                {"Y", "Auto-configurar cameras ONVIF / RTSP na rede local", kAccentCyan, kActScan},
+                {"X", "Adicionar DVR / NVR Intelbras (4, 8, 16 ou 32 canais)", kAccentAmber, kActIntelbras},
+                {"L", "Adicionar stream RTSP manual  |  [-] Credenciais & GitHub", kAccentEmerald, kActManualRtsp},
+            };
+            for (int r = 0; r < 3; ++r) {
+                int ry = boxY + 126 + r * 58;
+                SDL_Rect rowRect{tx, ry, boxW - 270, 46};
+                fillRoundedRect(renderer_, rowRect.x, rowRect.y, rowRect.w, rowRect.h, 12, kSurfacePill);
+                drawRoundedOutline(renderer_, rowRect.x, rowRect.y, rowRect.w, rowRect.h, 12, kBorderSubtle, 1);
+                drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb,
+                               rowRect.x + 14, rowRect.y + 11, rows[r].btn, rows[r].txt, rows[r].col, kTextPrimary);
+                browserTouchActions_.push_back({rowRect, rows[r].act});
+            }
         }
     } else {
+        // Section header bar above camera grid
+        char secLabel[96];
+        std::snprintf(secLabel, sizeof(secLabel), "DISPOSITIVOS NA REDE  (%zu)", cameras_.size());
+        drawText(fontSmall_, secLabel, 30, contentTop - 2, kTextDim);
+
+        int gridTop = contentTop + 22;
         constexpr int cols = 2;
-        constexpr int marginX = 24;
-        constexpr int gapX = 18;
-        constexpr int gapY = 14;
+        constexpr int marginX = 26;
+        constexpr int gapX = 20;
+        constexpr int gapY = 16;
         constexpr int cardW = (kScreenW - 2 * marginX - gapX) / cols;
-        constexpr int cardH = 122;
-        int visibleRows = std::max(1, (contentBottom - contentTop) / (cardH + gapY));
+        constexpr int cardH = 132;
+        int visibleRows = std::max(1, (contentBottom - gridTop) / (cardH + gapY));
 
         int selRow = selectedIndex_ / cols;
         if (selRow < browserScrollRow_) browserScrollRow_ = selRow;
@@ -1491,89 +1551,128 @@ void UiApp::renderBrowser() {
             int col = local % cols;
             int row = local / cols;
             int x = marginX + col * (cardW + gapX);
-            int y = contentTop + row * (cardH + gapY);
+            int y = gridTop + row * (cardH + gapY);
 
             const auto& cam = cameras_[i];
             bool selected = (i == selectedIndex_);
+            bool isPtz = (cam.ptzSupported || !cam.ptzXaddr.empty());
+            bool needsPass = (!cam.onvifResolved && cam.mainRtspUrl.empty());
 
-            drawRect(x, y, cardW, cardH, selected ? kColCardSel : kColCard);
-            drawOutline(x, y, cardW, cardH, selected ? kColCyan : kColBorder, selected ? 2 : 1);
+            SDL_Color cardAccent = needsPass ? kAccentRed :
+                                   (cam.source == CameraSource::IntelbrasDVR ? kAccentAmber :
+                                   (isPtz ? kAccentCyan : kAccentEmerald));
 
-            SDL_Color badgeCol = kColIndigo;
-            std::string badgeTxt = "ONVIF";
-            if (cam.source == CameraSource::IntelbrasDVR) {
-                badgeCol = kColAmber;
-                badgeTxt = "INTELBRAS";
-            } else if (cam.source == CameraSource::ManualRTSP) {
-                badgeCol = kColGreen;
-                badgeTxt = "RTSP";
+            drawElevatedCard(renderer_, x, y, cardW, cardH, 16, selected, cardAccent);
+
+            // Left Visual Emblem (Camera Lens / PTZ Dome)
+            drawLensEmblem(renderer_, x + 52, y + cardH / 2, 26, cardAccent, !needsPass, isPtz);
+
+            // Top-right Capability Pills
+            int tx = x + 98;
+            int tagX = tx;
+            std::string srcTxt = (cam.source == CameraSource::IntelbrasDVR) ? "INTELBRAS" :
+                                 (cam.source == CameraSource::ManualRTSP ? "RTSP" : "ONVIF");
+            SDL_Color srcCol = (cam.source == CameraSource::IntelbrasDVR) ? kAccentAmber :
+                               (cam.source == CameraSource::ManualRTSP ? kAccentEmerald : kAccentIndigo);
+            tagX += drawPillTag(renderer_, fontSmall_, drawTextCb, measureCb,
+                                tagX, y + 14, srcTxt, {18, 26, 40, 255}, srcCol, srcCol) + 8;
+
+            if (isPtz) {
+                tagX += drawPillTag(renderer_, fontSmall_, drawTextCb, measureCb,
+                                    tagX, y + 14, "PTZ 360", {10, 42, 58, 255}, kAccentCyan, kAccentCyan) + 8;
             }
-            drawRect(x + 14, y + 14, 96, 24, badgeCol);
-            drawText(fontSmall_, badgeTxt, x + 22, y + 17, kColBlack);
-
-            int tagX = x + 120;
             if (!cam.subRtspUrl.empty()) {
-                drawRect(tagX, y + 14, 92, 24, {16, 48, 42, 255});
-                drawOutline(tagX, y + 14, 92, 24, kColGreen, 1);
-                drawText(fontSmall_, "HD + SUB", tagX + 10, y + 17, kColGreen);
-                tagX += 100;
+                tagX += drawPillTag(renderer_, fontSmall_, drawTextCb, measureCb,
+                                    tagX, y + 14, "HD+SUB", {12, 44, 36, 255}, kAccentEmerald, kAccentEmerald) + 8;
             }
-            if (cam.ptzSupported || !cam.ptzXaddr.empty()) {
-                drawRect(tagX, y + 14, 114, 24, {18, 42, 66, 255});
-                drawOutline(tagX, y + 14, 114, 24, kColCyan, 1);
-                drawText(fontSmall_, "PTZ ROTATIVA", tagX + 8, y + 17, kColCyan);
-                tagX += 122;
-            }
-            if (!cam.onvifResolved && cam.mainRtspUrl.empty()) {
-                drawRect(tagX, y + 14, 128, 24, {65, 24, 24, 255});
-                drawOutline(tagX, y + 14, 128, 24, kColRed, 1);
-                drawText(fontSmall_, "REQUER SENHA", tagX + 8, y + 17, kColRed);
+            if (needsPass) {
+                drawPillTag(renderer_, fontSmall_, drawTextCb, measureCb,
+                            tagX, y + 14, "REQUER SENHA", {62, 16, 26, 255}, kAccentRed, kAccentRed);
             }
 
-            drawText(fontMed_, truncateWithEllipsis(cam.name, 42), x + 14, y + 46, kColWhite, cardW - 28);
+            // Camera Title
+            drawText(fontMed_, truncateWithEllipsis(cam.name, 36), tx, y + 46, kTextPrimary, cardW - 114);
 
+            // Model & IP line
             std::string meta;
             if (!cam.ip.empty()) meta += cam.ip;
             if (!cam.manufacturer.empty() || !cam.model.empty()) {
-                if (!meta.empty()) meta += "  |  ";
-                meta += cam.manufacturer;
-                if (!cam.manufacturer.empty() && !cam.model.empty()) meta += " ";
+                if (!meta.empty()) meta += "  •  ";
+                if (!cam.manufacturer.empty() && cam.manufacturer != "H264") {
+                    meta += cam.manufacturer;
+                    if (!cam.model.empty()) meta += " ";
+                }
                 meta += cam.model;
             }
-            if (meta.empty()) {
-                meta = intelbras::maskRtspPassword(cam.mainRtspUrl);
-            }
-            drawText(fontSmall_, truncateWithEllipsis(meta, 62), x + 14, y + 74, kColMuted, cardW - 28);
+            if (meta.empty()) meta = intelbras::maskRtspPassword(cam.mainRtspUrl);
+            drawText(fontSmall_, truncateWithEllipsis(meta, 52), tx, y + 75, kTextSecondary, cardW - 114);
 
-            std::string uriPreview = !cam.mainRtspUrl.empty()
-                                         ? intelbras::maskRtspPassword(cam.mainRtspUrl)
-                                         : ("Pressione [A] ou [L3] para informar usuario/senha (" + cam.ip + ")");
-            drawText(fontSmall_, truncateWithEllipsis(uriPreview, 66), x + 14, y + 96, {100, 116, 139, 255}, cardW - 28);
+            // Bottom Status Indicator
+            if (needsPass) {
+                fillCircle(renderer_, tx + 5, y + 109, 4, kAccentRed);
+                drawText(fontSmall_, "Pressione [A] ou [L3] para informar usuario/senha", tx + 16, y + 100, kAccentRed, cardW - 128);
+            } else {
+                fillCircle(renderer_, tx + 5, y + 109, 4, kAccentEmerald);
+                std::string stLine = selected ? "Pronta  •  [A] Assistir   [L3] Editar Senha"
+                                              : truncateWithEllipsis(intelbras::maskRtspPassword(cam.mainRtspUrl), 52);
+                drawText(fontSmall_, stLine, tx + 16, y + 100, selected ? kAccentCyan : kTextDim, cardW - 128);
+            }
         }
 
+        // Sleek vertical scrollbar
         int totalRows = (static_cast<int>(cameras_.size()) + cols - 1) / cols;
         if (totalRows > visibleRows) {
-            int barTrackH = contentBottom - contentTop - 16;
-            int barH = std::max(30, barTrackH * visibleRows / totalRows);
+            int barTrackH = contentBottom - gridTop - 12;
+            int barH = std::max(34, barTrackH * visibleRows / totalRows);
             int maxScroll = std::max(1, totalRows - visibleRows);
-            int barY = contentTop + (barTrackH - barH) * browserScrollRow_ / maxScroll;
-            drawRect(kScreenW - 10, contentTop, 4, barTrackH, {25, 32, 44, 255});
-            drawRect(kScreenW - 10, barY, 4, barH, kColCyan);
+            int barY = gridTop + (barTrackH - barH) * browserScrollRow_ / maxScroll;
+            fillRoundedRect(renderer_, kScreenW - 11, gridTop, 5, barTrackH, 2, {22, 30, 44, 255});
+            fillRoundedRect(renderer_, kScreenW - 11, barY, 5, barH, 2, kAccentCyan);
         }
     }
 
-    drawRect(0, kScreenH - 56, kScreenW, 56, kColPanel);
-    drawRect(0, kScreenH - 56, kScreenW, 1, kColBorder);
+    // Bottom Nintendo Switch Action Bar with Touchable Joy-Con Glyphs
+    drawRect(0, kScreenH - 60, kScreenW, 60, kSurfaceBar);
+    SDL_SetRenderDrawColor(renderer_, kBorderSubtle.r, kBorderSubtle.g, kBorderSubtle.b, 255);
+    SDL_RenderDrawLine(renderer_, 0, kScreenH - 60, kScreenW, kScreenH - 60);
 
-    const char* footer =
-        "[A] Abrir  [L3] Editar Senha  [Y] Buscar  [X] +Intelbras  [L] +RTSP  [R] Grade 2x2  [-] Config  [R3] Update  [ZL] Excluir  [+] Sair";
-    drawText(fontSmall_, footer, 14, kScreenH - 37, kColWhite, kScreenW - 28);
+    struct BarItem { const char* btn; const char* lbl; SDL_Color col; int act; };
+    const BarItem barItems[] = {
+        {"A",  "Abrir",      kAccentCyan,    kActOpen},
+        {"L3", "Senha",      kAccentIndigo,  kActEditCreds},
+        {"Y",  "Buscar",     kAccentEmerald, kActScan},
+        {"X",  "Intelbras",  kAccentAmber,   kActIntelbras},
+        {"L",  "RTSP",       kTextPrimary,   kActManualRtsp},
+        {"R",  "Grade 2x2",  kAccentCyan,    kActQuadGrid},
+        {"-",  "Config",     kTextSecondary, kActSettings},
+        {"R3", "Update",     kAccentEmerald, kActUpdate},
+        {"ZL", "Excluir",    kAccentRed,     kActDelete},
+    };
+
+    int bx = 20;
+    const int by = kScreenH - 42;
+    for (const auto& it : barItems) {
+        int w = drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb,
+                               bx, by, it.btn, it.lbl, it.col, kTextPrimary);
+        browserTouchActions_.push_back({SDL_Rect{bx - 4, kScreenH - 54, w + 10, 48}, it.act});
+        bx += w + 18;
+    }
 
     renderUpdateOverlay();
     renderToast();
 }
 
 void UiApp::renderFullscreen() {
+    using namespace ui_theme;
+
+    auto drawTextCb = [this](TTF_Font* f, const std::string& s, int x, int y, SDL_Color c, int mw) {
+        drawText(f, s, x, y, c, mw);
+    };
+    auto measureCb = [this](TTF_Font* f, const std::string& s) {
+        return measureTextWidth(f, s);
+    };
+
+    // Pure OLED black canvas
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
 
@@ -1582,83 +1681,117 @@ void UiApp::renderFullscreen() {
                        activeCameraHasPtz() ? 1.0f : digitalZoom_,
                        digitalPanX_, digitalPanY_);
 
-    // Subtle snapshot shutter flash
     if (nowMs() < snapshotFlashUntilMs_) {
         drawRect(0, 0, kScreenW, kScreenH, {255, 255, 255, 110});
     }
 
-    // Auto-Tour countdown progress bar at very top (2px OLED-friendly line)
+    // Auto-Tour progress accent line at top edge
     if (tourActive_) {
         int64_t rem = std::max<int64_t>(0, tourNextSwitchMs_ - nowMs());
         int64_t total = std::max<int64_t>(1000, settings_.tourIntervalSec * 1000);
         int barW = static_cast<int>((kScreenW * (total - rem)) / total);
-        drawRect(0, 0, kScreenW, 3, {20, 40, 34, 255});
-        drawRect(0, 0, barW, 3, kColGreen);
+        drawRect(0, 0, kScreenW, 3, {16, 36, 30, 255});
+        fillGradientH(renderer_, 0, 0, barW, 3, kAccentCyan, kAccentEmerald);
     }
 
     StreamStats st = singleSurface_.player ? singleSurface_.player->getStats() : StreamStats{};
     bool showHud = (nowMs() < hudVisibleUntilMs_) || !st.connected;
 
+    // Centered Glass Status Card while connecting / offline
     if (!st.connected) {
-        int boxW = 680;
-        int boxH = 154;
+        int boxW = 660;
+        int boxH = 160;
         int boxX = (kScreenW - boxW) / 2;
         int boxY = (kScreenH - boxH) / 2;
-        drawRect(boxX, boxY, boxW, boxH, kColOverlay);
-        drawOutline(boxX, boxY, boxW, boxH, st.errorText.empty() ? kColCyan : kColRed, 2);
+        drawElevatedCard(renderer_, boxX, boxY, boxW, boxH, 18, true, st.errorText.empty() ? kAccentCyan : kAccentRed);
+
+        if (st.errorText.empty()) {
+            drawRadarSpinner(renderer_, boxX + 58, boxY + boxH / 2, 26, nowMs(), kAccentCyan);
+        } else {
+            drawLensEmblem(renderer_, boxX + 58, boxY + boxH / 2, 26, kAccentRed, false, false);
+        }
 
         std::string camName = (activeCamIndex_ >= 0 && activeCamIndex_ < static_cast<int>(cameras_.size()))
                                   ? cameras_[activeCamIndex_].name
                                   : "Camera";
-        drawText(fontMed_, camName, boxX + 24, boxY + 20, kColWhite, boxW - 48);
+        drawText(fontTitle_, truncateWithEllipsis(camName, 34), boxX + 104, boxY + 24, kTextPrimary, boxW - 124);
         drawText(fontMed_, st.statusText.empty() ? "Conectando..." : st.statusText,
-                 boxX + 24, boxY + 56, st.errorText.empty() ? kColCyan : kColAmber, boxW - 48);
+                 boxX + 104, boxY + 62, st.errorText.empty() ? kAccentCyan : kAccentAmber, boxW - 124);
         if (!st.errorText.empty()) {
-            drawText(fontSmall_, truncateWithEllipsis(st.errorText, 78), boxX + 24, boxY + 92, kColRed, boxW - 48);
-            drawText(fontSmall_, "Dica: Volte com [B] e clique [L3] para editar a senha ou [Y] para TCP/UDP",
-                     boxX + 24, boxY + 118, kColMuted, boxW - 48);
+            drawText(fontSmall_, truncateWithEllipsis(st.errorText, 66), boxX + 104, boxY + 94, kAccentRed, boxW - 124);
+            drawText(fontSmall_, "Volte com [B] e clique [L3] para editar a senha ou [Y] para TCP/UDP",
+                     boxX + 104, boxY + 120, kTextSecondary, boxW - 124);
         } else {
-            drawText(fontSmall_, "Dica: Pressione [Y] para alternar TCP/UDP ou [X] para Sub-Stream",
-                     boxX + 24, boxY + 100, kColMuted, boxW - 48);
+            drawText(fontSmall_, "Dica: [Y] alterna TCP/UDP  •  [X] alterna Sub-Stream",
+                     boxX + 104, boxY + 106, kTextSecondary, boxW - 124);
         }
     }
 
     renderPtzIndicator();
 
+    // Floating Glassmorphism HUD Capsules
     if (showHud && activeCamIndex_ >= 0 && activeCamIndex_ < static_cast<int>(cameras_.size())) {
         const auto& cam = cameras_[activeCamIndex_];
 
-        drawRect(0, 3, kScreenW, 57, kColHudBg);
-
-        bool pulse = ((nowMs() / 600) % 2) == 0;
-        SDL_Color dotCol = st.connected ? (pulse ? kColRed : SDL_Color{150, 30, 30, 255}) : kColAmber;
-        drawRect(22, 23, 14, 14, dotCol);
-
+        // 1. Top-Left Camera Identity Capsule
         std::string title = cam.name + "  (" + std::to_string(activeCamIndex_ + 1) + "/" +
                             std::to_string(cameras_.size()) + ")";
-        if (tourActive_) title += "  [PATRULHA]";
-        drawText(fontMed_, truncateWithEllipsis(title, 42), 46, 18, kColWhite, 550);
+        if (tourActive_) title += "  •  PATRULHA";
+        int leftW = std::min(560, measureTextWidth(fontMed_, title) + 64);
+        fillRoundedRect(renderer_, 18, 16, leftW, 46, 23, kSurfaceGlass);
+        drawRoundedOutline(renderer_, 18, 16, leftW, 46, 23, kBorderGlass, 1);
 
+        bool pulse = ((nowMs() / 600) % 2) == 0;
+        SDL_Color dotCol = st.connected ? kAccentRed : kAccentAmber;
+        if (st.connected && pulse) {
+            fillCircle(renderer_, 40, 39, 10, {244, 63, 94, 80});
+        }
+        fillCircle(renderer_, 40, 39, 5, dotCol);
+        drawText(fontMed_, truncateWithEllipsis(title, 40), 56, 28, kTextPrimary, leftW - 72);
+
+        // 2. Top-Right Telemetry + Battery/Clock Capsule
         char tel[220];
-        std::snprintf(tel, sizeof(tel), "%s | %dx%d | %.1f fps | %.0f kbps | %s | %s | %s | %s",
+        std::snprintf(tel, sizeof(tel), "%s  •  %dx%d  •  %.1f fps  •  %.0f kbps  •  %s  •  %s  •  %s  •  %s",
                       st.codecName.empty() ? "---" : st.codecName.c_str(),
                       st.width, st.height,
                       st.fps, st.kbps,
-                      activeSubStream_ ? "EXTRA" : "MAIN",
+                      activeSubStream_ ? "SUB" : "HD",
                       settings_.transport == RtspTransport::TCP ? "TCP" : "UDP",
                       st.usingHwAccel ? "NVDEC" : "SW",
                       clockStr_.c_str());
-        int tw = measureTextWidth(fontSmall_, tel);
-        drawText(fontSmall_, tel, std::max(580, kScreenW - tw - 20), 21, kColCyan);
+        int telW = measureTextWidth(fontSmall_, tel);
+        int rightW = std::min(670, telW + 64);
+        int rightX = kScreenW - rightW - 18;
+        fillRoundedRect(renderer_, rightX, 16, rightW, 46, 23, kSurfaceGlass);
+        drawRoundedOutline(renderer_, rightX, 16, rightW, 46, 23, kBorderGlass, 1);
+        drawText(fontSmall_, tel, rightX + 18, 30, kAccentCyan, rightW - 60);
+        drawBatteryIcon(renderer_, rightX + rightW - 38, 32, static_cast<int>(batteryPct_), batteryCharging_);
 
-        drawRect(0, kScreenH - 48, kScreenW, 48, kColHudBg);
-        std::string hints;
+        // 3. Bottom Floating Action Dock
+        const int dockW = kScreenW - 44;
+        const int dockX = 22;
+        const int dockY = kScreenH - 60;
+        fillRoundedRect(renderer_, dockX, dockY, dockW, 44, 22, kSurfaceGlass);
+        drawRoundedOutline(renderer_, dockX, dockY, dockW, 44, 22, kBorderGlass, 1);
+
+        int hx = dockX + 18;
+        const int hy = dockY + 10;
         if (activeCameraHasPtz()) {
-            hints = "[Analogico] PTZ  [ZL+Anlg] Zoom  [L3] Presets  [R3] Home  [-] Foto  [+] Patrulha  [X] HD/Sub  [Y] TCP/UDP  [B] Lista";
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "L/R", "Cam", kTextPrimary) + 16;
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "L3", "Preset", kAccentCyan) + 16;
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "R3", "Home", kAccentCyan) + 16;
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "ZL", "Zoom/Tela", kAccentIndigo) + 16;
         } else {
-            hints = "[ZL+Anlg] Zoom Digital  [R3] Reset  [-] Foto  [+] Patrulha  [L/R] Cam  [X] HD/Sub  [Y] TCP/UDP  [ZR] NVDEC  [B] Lista";
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "L/R", "Cam", kTextPrimary) + 16;
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "ZL", "Zoom 4x", kAccentCyan) + 16;
+            hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "R3", "Reset", kTextSecondary) + 16;
         }
-        drawText(fontSmall_, hints, 16, kScreenH - 33, kColWhite, kScreenW - 32);
+        hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "-", "Foto", kAccentEmerald) + 16;
+        hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "+", "Patrulha", kAccentAmber) + 16;
+        hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "X", "HD/Sub", kAccentCyan) + 16;
+        hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "Y", "TCP/UDP", kAccentIndigo) + 16;
+        hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "ZR", "NVDEC", kTextSecondary) + 16;
+        drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "B", "Lista", kAccentRed);
     }
 
     renderUpdateOverlay();
@@ -1666,68 +1799,102 @@ void UiApp::renderFullscreen() {
 }
 
 void UiApp::renderQuadGrid() {
+    using namespace ui_theme;
+
+    auto drawTextCb = [this](TTF_Font* f, const std::string& s, int x, int y, SDL_Color c, int mw) {
+        drawText(f, s, x, y, c, mw);
+    };
+    auto measureCb = [this](TTF_Font* f, const std::string& s) {
+        return measureTextWidth(f, s);
+    };
+
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
 
-    constexpr int topBarH = 42;
-    constexpr int botBarH = 40;
+    constexpr int topBarH = 48;
+    constexpr int botBarH = 48;
     const int gridH = kScreenH - topBarH - botBarH;
     const int tileW = kScreenW / 2;
     const int tileH = gridH / 2;
 
-    drawRect(0, 0, kScreenW, topBarH, kColPanel);
-    int totalPages = std::max(1, (static_cast<int>(cameras_.size()) + 3) / 4);
-    std::string header = "FNS DVR  -  Grade 2x2  -  Pagina " + std::to_string(quadPage_ + 1) + "/" + std::to_string(totalPages) +
-                         "  (" + ((settings_.preferSubStreamInGrid || isAppletMode_) ? "Sub-Stream Leve" : "Stream Principal") + ")";
-    drawText(fontMed_, header, 20, 9, kColWhite);
+    // Top bar
+    drawRect(0, 0, kScreenW, topBarH, kSurfaceBar);
+    fillGradientH(renderer_, 0, topBarH - 1, kScreenW, 1, kAccentCyan, kAccentEmerald);
 
+    drawLensEmblem(renderer_, 26, 24, 12, kAccentCyan, true, false);
+    int totalPages = std::max(1, (static_cast<int>(cameras_.size()) + 3) / 4);
+    std::string header = "FNS DVR  •  Grade 2x2  •  Pagina " + std::to_string(quadPage_ + 1) + "/" + std::to_string(totalPages);
+    drawText(fontMed_, header, 48, 12, kTextPrimary);
+
+    drawPillTag(renderer_, fontSmall_, drawTextCb, measureCb,
+                420, 13, (settings_.preferSubStreamInGrid || isAppletMode_) ? "SUB-STREAM LEVE" : "STREAM PRINCIPAL",
+                kSurfacePill, kAccentCyan, kAccentCyan);
+
+    // Battery + Clock right
     char rightInfo[48];
-    std::snprintf(rightInfo, sizeof(rightInfo), "%u%%%s  |  %s",
-                  batteryPct_, batteryCharging_ ? "+" : "", clockStr_.c_str());
+    std::snprintf(rightInfo, sizeof(rightInfo), "%u%%  %s", batteryPct_, clockStr_.c_str());
     int rw = measureTextWidth(fontSmall_, rightInfo);
-    drawText(fontSmall_, rightInfo, kScreenW - rw - 20, 12, kColMuted);
+    drawBatteryIcon(renderer_, kScreenW - rw - 54, 17, static_cast<int>(batteryPct_), batteryCharging_);
+    drawText(fontSmall_, rightInfo, kScreenW - rw - 20, 16, kTextPrimary);
 
     for (int i = 0; i < 4; ++i) {
         int col = i % 2;
         int row = i / 2;
-        SDL_Rect area{col * tileW + 2, topBarH + row * tileH + 2, tileW - 4, tileH - 4};
+        SDL_Rect area{col * tileW + 6, topBarH + row * tileH + 6, tileW - 12, tileH - 12};
 
-        drawRect(area.x, area.y, area.w, area.h, {8, 10, 14, 255});
+        fillRoundedRect(renderer_, area.x, area.y, area.w, area.h, 12, {8, 12, 20, 255});
 
         auto& surf = quadSurfaces_[i];
         if (surf.cameraIndex >= 0 && surf.cameraIndex < static_cast<int>(cameras_.size())) {
-            renderVideoSurface(surf, area, settings_.stretchToFill);
+            SDL_Rect vidRect{area.x + 2, area.y + 2, area.w - 4, area.h - 4};
+            renderVideoSurface(surf, vidRect, settings_.stretchToFill);
             StreamStats st = surf.player ? surf.player->getStats() : StreamStats{};
 
-            drawRect(area.x, area.y, area.w, 26, {0, 0, 0, 175});
+            if (!st.connected && st.connecting) {
+                drawRadarSpinner(renderer_, area.x + area.w / 2, area.y + area.h / 2, 20, nowMs(), kAccentCyan);
+            }
+
+            // Glass pill overlay at top of each tile
+            fillRoundedRect(renderer_, area.x + 10, area.y + 8, area.w - 20, 28, 14, {6, 10, 18, 190});
             const auto& cam = cameras_[surf.cameraIndex];
+            fillCircle(renderer_, area.x + 24, area.y + 22, 4, st.connected ? kAccentEmerald : (st.connecting ? kAccentAmber : kAccentRed));
             std::string label = cam.name;
-            if (cam.ptzSupported || !cam.ptzXaddr.empty()) label += " [PTZ]";
-            drawText(fontSmall_, truncateWithEllipsis(label, 38), area.x + 10, area.y + 4, kColWhite, area.w - 130);
+            if (cam.ptzSupported || !cam.ptzXaddr.empty()) label += "  [PTZ]";
+            drawText(fontSmall_, truncateWithEllipsis(label, 38), area.x + 36, area.y + 13, kTextPrimary, area.w - 150);
 
             char miniStat[48];
             if (st.connected) {
                 std::snprintf(miniStat, sizeof(miniStat), "%.0f fps", st.fps);
-                drawText(fontSmall_, miniStat, area.x + area.w - 72, area.y + 4, kColGreen);
+                drawText(fontSmall_, miniStat, area.x + area.w - 76, area.y + 13, kAccentEmerald);
             } else {
-                drawText(fontSmall_, st.connecting ? "Conectando..." : "Offline",
-                         area.x + area.w - 110, area.y + 4, st.connecting ? kColAmber : kColRed);
+                drawText(fontSmall_, st.connecting ? "Conectando" : "Offline",
+                         area.x + area.w - 102, area.y + 13, st.connecting ? kAccentAmber : kAccentRed);
             }
         } else {
-            drawText(fontSmall_, "Sem camera neste slot", area.x + area.w / 2 - 80, area.y + area.h / 2 - 8, kColMuted);
+            drawLensEmblem(renderer_, area.x + area.w / 2, area.y + area.h / 2 - 14, 18, kBorderSubtle, false, false);
+            drawText(fontSmall_, "Slot disponivel", area.x + area.w / 2 - 52, area.y + area.h / 2 + 16, kTextDim);
         }
 
         if (i == quadSelectedTile_) {
-            drawOutline(area.x, area.y, area.w, area.h, kColCyan, 3);
+            drawRoundedOutline(renderer_, area.x - 1, area.y - 1, area.w + 2, area.h + 2, 13, {0, 212, 255, 95}, 2);
+            drawRoundedOutline(renderer_, area.x, area.y, area.w, area.h, 12, kAccentCyan, 2);
         } else {
-            drawOutline(area.x, area.y, area.w, area.h, kColBorder, 1);
+            drawRoundedOutline(renderer_, area.x, area.y, area.w, area.h, 12, kBorderSubtle, 1);
         }
     }
 
-    drawRect(0, kScreenH - botBarH, kScreenW, botBarH, kColPanel);
-    drawText(fontSmall_,
-             "[D-Pad / Toque] Selecionar   [A] Tela Cheia + PTZ   [L/R] Pagina   [X] Sub/Main   [Y] TCP/UDP   [B] Lista",
-             20, kScreenH - 29, kColWhite, kScreenW - 40);
+    // Bottom bar with Joy-Con glyphs
+    drawRect(0, kScreenH - botBarH, kScreenW, botBarH, kSurfaceBar);
+    SDL_SetRenderDrawColor(renderer_, kBorderSubtle.r, kBorderSubtle.g, kBorderSubtle.b, 255);
+    SDL_RenderDrawLine(renderer_, 0, kScreenH - botBarH, kScreenW, kScreenH - botBarH);
+
+    int hx = 24;
+    const int hy = kScreenH - 36;
+    hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "A", "Tela Cheia + PTZ", kAccentCyan) + 22;
+    hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "L/R", "Trocar Pagina", kTextPrimary) + 22;
+    hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "X", "Sub / Principal", kAccentEmerald) + 22;
+    hx += drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "Y", "TCP / UDP", kAccentIndigo) + 22;
+    drawJoyConHint(renderer_, fontSmall_, drawTextCb, measureCb, hx, hy, "B", "Lista", kAccentRed);
 
     renderUpdateOverlay();
     renderToast();
@@ -1735,16 +1902,20 @@ void UiApp::renderQuadGrid() {
 
 void UiApp::renderToast() {
     if (toastMsg_.empty() || nowMs() > toastUntilMs_) return;
+    using namespace ui_theme;
 
     int tw = measureTextWidth(fontSmall_, toastMsg_);
-    int boxW = std::min(kScreenW - 60, tw + 44);
-    int boxH = 40;
+    int boxW = std::min(kScreenW - 64, tw + 56);
+    int boxH = 42;
     int boxX = (kScreenW - boxW) / 2;
-    int boxY = kScreenH - 108;
+    int boxY = kScreenH - 116;
 
-    drawRect(boxX, boxY, boxW, boxH, kColOverlay);
-    drawOutline(boxX, boxY, boxW, boxH, toastError_ ? kColRed : kColCyan, 2);
-    drawText(fontSmall_, toastMsg_, boxX + 22, boxY + 10, toastError_ ? kColRed : kColWhite, boxW - 44);
+    SDL_Color accent = toastError_ ? kAccentRed : kAccentCyan;
+    fillRoundedRect(renderer_, boxX + 2, boxY + 4, boxW, boxH, 21, {0, 0, 0, 140});
+    fillRoundedRect(renderer_, boxX, boxY, boxW, boxH, 21, kSurfaceGlass);
+    drawRoundedOutline(renderer_, boxX, boxY, boxW, boxH, 21, accent, 2);
+    fillCircle(renderer_, boxX + 20, boxY + boxH / 2, 5, accent);
+    drawText(fontSmall_, toastMsg_, boxX + 34, boxY + 12, toastError_ ? kAccentRed : kTextPrimary, boxW - 48);
 }
 
 void UiApp::handleBrowserInput(u64 kDown, bool tapped, int tapX, int tapY) {
@@ -1766,61 +1937,80 @@ void UiApp::handleBrowserInput(u64 kDown, bool tapped, int tapX, int tapY) {
         }
     }
 
-    if (kDown & HidNpadButton_A) {
-        if (count > 0) openFullscreen(selectedIndex_);
-    } else if (kDown & HidNpadButton_StickL) {
-        if (count > 0) editCameraCredentialsWizard(selectedIndex_, false);
-    } else if (kDown & HidNpadButton_Y) {
-        startOnvifScan(false);
-    } else if (kDown & HidNpadButton_X) {
-        runIntelbrasWizard();
-    } else if (kDown & HidNpadButton_L) {
-        runManualRtspWizard();
-    } else if (kDown & HidNpadButton_R) {
-        openQuadGrid(0);
-    } else if (kDown & HidNpadButton_Minus) {
-        runSettingsWizard();
-    } else if (kDown & HidNpadButton_StickR) {
-        if (latestRelease_.ok && latestRelease_.updateAvailable && !latestRelease_.downloadUrl.empty()) {
-            startUpdateDownload(latestRelease_.downloadUrl, latestRelease_.latestVersion);
-        } else {
-            startUpdateCheck(true, false);
+    auto triggerAction = [&](int act) {
+        switch (act) {
+            case kActOpen:       if (count > 0) openFullscreen(selectedIndex_); break;
+            case kActEditCreds:  if (count > 0) editCameraCredentialsWizard(selectedIndex_, false); break;
+            case kActScan:       startOnvifScan(false); break;
+            case kActIntelbras:  runIntelbrasWizard(); break;
+            case kActManualRtsp: runManualRtspWizard(); break;
+            case kActQuadGrid:   openQuadGrid(0); break;
+            case kActSettings:   runSettingsWizard(); break;
+            case kActDelete:     deleteSelectedCamera(); break;
+            case kActUpdate:
+                if (latestRelease_.ok && latestRelease_.updateAvailable && !latestRelease_.downloadUrl.empty()) {
+                    startUpdateDownload(latestRelease_.downloadUrl, latestRelease_.latestVersion);
+                } else {
+                    startUpdateCheck(true, false);
+                }
+                break;
+            default: break;
         }
-    } else if (kDown & HidNpadButton_ZL) {
-        deleteSelectedCamera();
-    } else if (kDown & HidNpadButton_ZR) {
+    };
+
+    if (kDown & HidNpadButton_A)          triggerAction(kActOpen);
+    else if (kDown & HidNpadButton_StickL) triggerAction(kActEditCreds);
+    else if (kDown & HidNpadButton_Y)      triggerAction(kActScan);
+    else if (kDown & HidNpadButton_X)      triggerAction(kActIntelbras);
+    else if (kDown & HidNpadButton_L)      triggerAction(kActManualRtsp);
+    else if (kDown & HidNpadButton_R)      triggerAction(kActQuadGrid);
+    else if (kDown & HidNpadButton_Minus)  triggerAction(kActSettings);
+    else if (kDown & HidNpadButton_StickR) triggerAction(kActUpdate);
+    else if (kDown & HidNpadButton_ZL)     triggerAction(kActDelete);
+    else if (kDown & HidNpadButton_ZR) {
         settings_.transport = (settings_.transport == RtspTransport::TCP) ? RtspTransport::UDP : RtspTransport::TCP;
         config_store::save(settings_, cameras_);
         showToast(std::string("Transporte padrao: ") + (settings_.transport == RtspTransport::TCP ? "RTSP TCP" : "RTSP UDP"), false, 2200);
     }
 
-    if (tapped && count > 0) {
-        int contentTop = 78;
-        if (latestRelease_.ok && latestRelease_.updateAvailable) contentTop += 50;
-        if (scanning_.load() || authBusy_.load()) contentTop += 58;
-        int contentBottom = kScreenH - 64;
-        constexpr int cols = 2;
-        constexpr int marginX = 24;
-        constexpr int gapX = 18;
-        constexpr int gapY = 14;
-        constexpr int cardW = (kScreenW - 2 * marginX - gapX) / cols;
-        constexpr int cardH = 122;
-        int visibleRows = std::max(1, (contentBottom - contentTop) / (cardH + gapY));
-        int startIdx = browserScrollRow_ * cols;
-        int maxIdx = std::min(count, startIdx + visibleRows * cols);
+    // Touch screen support: action bar, update banner, empty-state buttons, and camera cards
+    if (tapped) {
+        for (const auto& ta : browserTouchActions_) {
+            if (pointInRect(tapX, tapY, ta.rect)) {
+                triggerAction(ta.actionId);
+                return;
+            }
+        }
 
-        for (int i = startIdx; i < maxIdx; ++i) {
-            int local = i - startIdx;
-            int col = local % cols;
-            int row = local / cols;
-            SDL_Rect r{marginX + col * (cardW + gapX), contentTop + row * (cardH + gapY), cardW, cardH};
-            if (pointInRect(tapX, tapY, r)) {
-                if (selectedIndex_ == i) {
-                    openFullscreen(i);
-                } else {
-                    selectedIndex_ = i;
+        if (count > 0) {
+            int contentTop = 84;
+            if (latestRelease_.ok && latestRelease_.updateAvailable) contentTop += 52;
+            if (scanning_.load() || authBusy_.load()) contentTop += 64;
+            int gridTop = contentTop + 22;
+            int contentBottom = kScreenH - 68;
+            constexpr int cols = 2;
+            constexpr int marginX = 26;
+            constexpr int gapX = 20;
+            constexpr int gapY = 16;
+            constexpr int cardW = (kScreenW - 2 * marginX - gapX) / cols;
+            constexpr int cardH = 132;
+            int visibleRows = std::max(1, (contentBottom - gridTop) / (cardH + gapY));
+            int startIdx = browserScrollRow_ * cols;
+            int maxIdx = std::min(count, startIdx + visibleRows * cols);
+
+            for (int i = startIdx; i < maxIdx; ++i) {
+                int local = i - startIdx;
+                int col = local % cols;
+                int row = local / cols;
+                SDL_Rect r{marginX + col * (cardW + gapX), gridTop + row * (cardH + gapY), cardW, cardH};
+                if (pointInRect(tapX, tapY, r)) {
+                    if (selectedIndex_ == i) {
+                        openFullscreen(i);
+                    } else {
+                        selectedIndex_ = i;
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -1992,7 +2182,6 @@ void UiApp::handleFullscreenInput(u64 kDown,
             ptzHudUntilMs_ = t + 1200;
         }
     } else {
-        // Digital Zoom (ZL + Stick Y) & Pan (Stick X/Y when zoomed) for fixed cameras!
         if (zlHeld && std::fabs(useY) > 0.22f) {
             digitalZoom_ = std::max(1.0f, std::min(4.0f, digitalZoom_ + useY * 0.045f));
             zlUsedForZoom_ = true;
@@ -2006,7 +2195,6 @@ void UiApp::handleFullscreenInput(u64 kDown,
         }
     }
 
-    // Short press on ZL (without zooming) toggles Aspect Ratio
     if (!(kHeld & HidNpadButton_ZL) && (padGetButtonsUp(&pad_) & HidNpadButton_ZL) && !zlUsedForZoom_) {
         settings_.stretchToFill = !settings_.stretchToFill;
         config_store::save(settings_, cameras_);
@@ -2059,8 +2247,8 @@ void UiApp::handleQuadGridInput(u64 kDown, bool tapped, int tapX, int tapY) {
     }
 
     if (tapped) {
-        constexpr int topBarH = 42;
-        constexpr int botBarH = 40;
+        constexpr int topBarH = 48;
+        constexpr int botBarH = 48;
         const int tileW = kScreenW / 2;
         const int tileH = (kScreenH - topBarH - botBarH) / 2;
         if (tapY >= topBarH && tapY <= kScreenH - botBarH) {

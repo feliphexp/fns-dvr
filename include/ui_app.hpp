@@ -256,4 +256,10 @@ private:
     std::string toastMsg_;
     bool toastError_ = false;
     int64_t toastUntilMs_ = 0;
+
+    struct TouchAction {
+        SDL_Rect rect{};
+        int actionId = 0;
+    };
+    std::vector<TouchAction> browserTouchActions_;
 };

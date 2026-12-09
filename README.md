@@ -10,7 +10,10 @@
 
 ---
 
-## Principais Recursos (v1.2.0)
+## Principais Recursos (v1.3.0)
+
+- **Interface Exclusiva *Obsidian Tactical OLED UI***:
+  - Cards elevados com cantos arredondados, sombra suave, halo luminoso ciano/esmeralda (*OLED glow*), emblemas vetoriais de lente/PTZ por dispositivo, radar animado durante buscas e autenticação, barra inferior com **glifos nativos dos botões Joy-Con totalmente tocáveis**, ícones gráficos de **Wi-Fi e Bateria**, **HUD flutuante glassmorphism** em Tela Cheia e **bússola radar PTZ em tempo real**.
 
 - **Configuração 100% Automática (Zero-Config)**:
   - Ao abrir pela primeira vez, executa automaticamente:
